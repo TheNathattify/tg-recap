@@ -847,19 +847,36 @@ def group_buttons(entities, cfg: Config):
 # --------------------------------------------------------------------------
 
 class Reporter:
-    """Progression des étapes : toujours en log ; + message Telegram si un
-    canal d'envoi est fourni (chat privé du bot pendant un /recap)."""
+    """Progression des étapes : toujours en log ; + UN SEUL message Telegram
+    édité au fur et à mesure si un canal d'envoi est fourni (chat privé du
+    bot pendant un /recap). finish() supprime ce message pour ne laisser que
+    le récap final."""
 
     def __init__(self, send=None):
-        self._send = send  # callable async (str) -> None
+        self._send = send  # callable async (str) -> Message
+        self._msg = None
 
     async def step(self, n: int, total: int, text: str):
+        line = f"⏳ Étape {n}/{total} — {text}"
         log.info("Étape %d/%d — %s", n, total, text)
-        if self._send is not None:
+        if self._send is None:
+            return
+        try:
+            if self._msg is None:
+                self._msg = await self._send(line)
+            else:
+                await self._msg.edit(line)
+        except Exception as e:
+            log.warning("Envoi de la progression impossible : %s", e)
+
+    async def finish(self):
+        """Supprime le message de progression (il ne reste que le récap)."""
+        if self._msg is not None:
             try:
-                await self._send(f"⏳ Étape {n}/{total} — {text}")
+                await self._msg.delete()
             except Exception as e:
-                log.warning("Envoi de la progression impossible : %s", e)
+                log.warning("Suppression du message de progression impossible : %s", e)
+            self._msg = None
 
 
 async def prepare_window(user_client, cfg: Config, now: datetime, from_s=None, to_s=None,
@@ -1259,11 +1276,12 @@ def register_bot_handlers(bot, user_client, cfg: Config):
             return
         parsed = expand_day_args(parsed, cfg, now)
         _, from_s, to_s, from_day, to_day = parsed
-        reporter = Reporter(send=event.reply)  # progression étape par étape dans le chat privé
+        reporter = Reporter(send=event.reply)  # un seul message édité dans le chat privé
         try:
             since, until, collected = await prepare_window(
                 user_client, cfg, now, from_s, to_s, from_day, to_day, reporter=reporter)
         except ValueError as e:
+            await reporter.finish()
             await event.reply(f"❌ {e} — exemple : /recap 08:00 18:30")
             return
         try:
@@ -1272,7 +1290,10 @@ def register_bot_handlers(bot, user_client, cfg: Config):
                              reporter=reporter)
         except Exception as e:
             log.exception("Échec du récap")
+            await reporter.finish()
             await event.reply(f"❌ Échec du récap : {e}")
+        else:
+            await reporter.finish()  # ne garde que le récap dans le chat
 
 
 def next_recap_at(cfg: Config, now: datetime) -> datetime:
