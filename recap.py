@@ -186,7 +186,8 @@ async def set_bot_commands(bot, cfg=None):
         peer_user = getattr(tl_types, "BotCommandScopePeerUser", None)  # layers récents
         scope_chat = getattr(tl_types, "BotCommandScopeChat", None)     # layers anciens
         if peer_user is not None:
-            scope = peer_user(peer=tl_types.PeerUser(oid), user_id=oid)
+            scope = peer_user(peer=tl_types.InputPeerUser(oid, 0),
+                              user_id=tl_types.InputUser(oid, 0))
         elif scope_chat is not None:
             scope = scope_chat(chat_id=oid)
     await bot(tl_functions.bots.SetBotCommandsRequest(
