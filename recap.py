@@ -251,7 +251,9 @@ Règles strictes :
 - Mode [sélectif] : ne retiens que ce qui mérite une lecture/réponse ou un
   sujet vraiment intéressant ; ignore le bavardage sans substance.
 - Un lien [msg](...) doit TOUJOURS utiliser un id présent dans les messages
-  fournis. Format EXACT attendu : [msg](https://t.me/c/<id_sans_-100>/<message_id>)
+  fournis DANS LA MÊME SECTION (## <Groupe>) : un lien placé dans la section
+  d'un groupe ne doit JAMAIS pointer vers un message d'un autre chat.
+  Format EXACT attendu : [msg](https://t.me/c/<id_sans_-100>/<message_id>)
   Exemple concret : [msg](https://t.me/c/1001234567890/24262)
   INTERDIT : [texte]([24262]) ou toute URL qui n'est pas un https://t.me/c/...
   N'invente jamais d'id, de lien, de pseudo ou de fait.
@@ -682,28 +684,71 @@ def build_link_map(collected) -> dict:
 
 
 def fix_links(recap_md: str, collected) -> str:
-    """Répare les liens du récap généré par l'IA : chaque [texte](url) doit
-    pointer vers un (chat, message) réellement présent dans l'extract — sinon on
-    corrige le chat, ou on enlève le lien (texte seul)."""
+    """Répare les liens du récap généré par l'IA, PAR SECTION : un
+    [texte](url) dans une section '## <Groupe>' ne doit pointer QUE vers un
+    message de CE groupe/sujet. Un lien vers un message d'un AUTRE chat
+    (hors sujet dans la section) est supprimé (texte seul) ; un mauvais chat
+    est corrigé uniquement si le message appartient bien à la section."""
+    section_msgs = {}   # nom affiché -> {msg_id: lien complet}
+    for (name, _mode, entries, _o) in collected:
+        m = section_msgs.setdefault(name, {})
+        for (_d, line, _o2) in entries:
+            idm = re.match(r"\[(\d+)\]", line.strip())
+            lm = re.search(r"https://t\.me/c/\d+/\d+", line)
+            if idm and lm:
+                m[idm.group(1)] = lm.group(0)
+    parent_msgs = {}    # groupe parent -> messages (pour les sections "Groupe › Sujet")
+    for name, m in section_msgs.items():
+        parent_msgs.setdefault(name.split(" › ")[0], {}).update(m)
     id_to_link = build_link_map(collected)
     known_full = set(id_to_link.values())
 
+    current = None  # section courante reconnue (None = repli global)
+
+    def section_map():
+        if current is None:
+            return None
+        merged = dict(parent_msgs.get(current.split(" › ")[0], {}))
+        merged.update(section_msgs.get(current, {}))
+        return merged
+
     def repl(m):
         text, url = m.group(1), m.group(2).strip()
+        sec = section_map()
         lm = re.fullmatch(r"https://t\.me/c/(\d+)/(\d+)", url)
         if lm:
             full = f"https://t.me/c/{lm.group(1)}/{lm.group(2)}"
             if full in known_full:
-                return m.group(0)                      # lien valide
-            if lm.group(2) in id_to_link:               # mauvais chat -> corrigé
+                # lien valide globalement : OK seulement si le message
+                # appartient à la section courante
+                if sec is None or full in sec.values():
+                    return m.group(0)
+                return text  # message d'un autre chat -> hors sujet ici
+            if sec is not None:
+                if lm.group(2) in sec:                    # mauvais chat, bon message de la section
+                    return f"[{text}]({sec[lm.group(2)]})"
+                return text                              # message hors section -> pas de lien
+            if lm.group(2) in id_to_link:                # repli hors section reconnue
                 return f"[{text}]({id_to_link[lm.group(2)]})"
-            return text                                 # message inconnu -> pas de lien
+            return text
         bm = re.fullmatch(r"\[?(\d+)\]?", url)          # forme [texte]([24262])
         if bm and bm.group(1) in id_to_link:
-            return f"[{text}]({id_to_link[bm.group(1)]})"
+            if sec is None:
+                return f"[{text}]({id_to_link[bm.group(1)]})"
+            if bm.group(1) in sec:
+                return f"[{text}]({sec[bm.group(1)]})"
+            return text
         return text
 
-    return MD_LINK_RE.sub(repl, recap_md)
+    out = []
+    for line in recap_md.splitlines():
+        hm = re.match(r"^#{1,6}\s+(.*)$", line)
+        if hm:
+            name = re.sub(r"\s*[\(\[]?(complet|sélectif)[\)\]]?\s*$", "", hm.group(1).strip())
+            current = name if (name in section_msgs
+                               or name.split(" › ")[0] in parent_msgs) else None
+        out.append(MD_LINK_RE.sub(repl, line))
+    return "\n".join(out)
 
 
 def _cut_point(line: str, limit: int) -> int:
