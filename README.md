@@ -159,14 +159,16 @@ sur GitHub) pour que TrueNAS tire l'image sans credentials — ou configure un P
 ```bash
 sudo cp deploy/tg-recap.service deploy/tg-recap.timer deploy/tg-recap-listener.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now tg-recap.timer            # récap quotidien à 18h30
-sudo systemctl enable --now tg-recap-listener.service # bot /recap en permanence
+sudo systemctl enable --now tg-recap-listener.service # bot /recap + récap auto 18h30 (dans le même process)
+# OU (sans bot) : sudo systemctl enable --now tg-recap.timer
 ```
 
-- Le récap part à **18h30** (`OnCalendar=*-*-* 18:30:00`, modifiable dans le timer).
+- ⚠️ **Ne jamais lancer le timer ET le listener en même temps** : même fichier
+  `recap_session.session` (verrou SQLite). Le listener (`--listen`) fait **aussi**
+  le récap quotidien à `RECAP_AT` (18h30) en interne — choisis l'un ou l'autre.
 - Un échec sort en code non-zéro : `systemctl status tg-recap.service` / `journalctl -u tg-recap.service`.
 - Après modification de `.env` : rien à faire pour le timer (`.env` relu à chaque run) ;
-  `sudo systemctl restart tg-recap-listener.service` pour le bot.
+  `sudo systemctl restart tg-recap-listener.service` pour le listener.
 - ⚠️ **Ne jamais lancer le timer ET le listener en même temps** : même fichier
   `recap_session.session` (SQLite verrouillé). Le listener (`--listen`) fait **aussi**
   le récap quotidien à `RECAP_AT` en interne — choisis l'un ou l'autre.
