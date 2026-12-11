@@ -128,6 +128,8 @@ class Config:
         self.recap_at = os.environ.get("RECAP_AT", DEFAULT_RECAP_AT)
         # Nb de chats lus en parallèle (extract + stats).
         self.parallel = max(1, int(os.environ.get("RECAP_PARALLEL", "5")))
+        # Nb max de topics (sujets) lus par groupe forum.
+        self.max_topics = max(1, int(os.environ.get("RECAP_MAX_TOPICS", "50")))
 
         session = os.environ.get("SESSION_NAME", "recap_session")
         # Path("/a") / "/b" == "/b" : compatible avec un SESSION_NAME absolu.
@@ -227,7 +229,8 @@ Chaque groupe est annoté d'un mode : [complet] ou [sélectif].
 
 Rédige un récap en Markdown, en français, structuré ainsi :
 
-## <Nom du groupe> ([mode])
+## <Nom> ([mode])
+(<Nom> = un groupe/canal, ou "Groupe › Sujet" pour un topic de forum)
 - **<Sujet / fil de discussion>** : 1 à 3 phrases résumant les échanges.
   Si un point mérite d'être lu ou mérite une réponse, cite le lien du message
   clé au format [msg](https://t.me/c/<id>/<message_id>) en reprenant
@@ -409,8 +412,17 @@ def chat_matches(spec: str, entity) -> bool:
     return s in (uname, sid, title)
 
 
-async def fetch_chat(client: TelegramClient, entity, since: datetime, until: datetime, cfg: Config):
-    """Extract d'un chat sur [since, until].
+async def list_topics(client: TelegramClient, entity, limit: int):
+    """Topics (sujets) d'un groupe forum, via messages.GetForumTopicsRequest."""
+    from telethon.tl import functions as tl_functions
+    res = await client(tl_functions.messages.GetForumTopicsRequest(
+        peer=entity, offset_date=None, offset_id=0, offset_topic=0, limit=limit))
+    return list(res.topics)
+
+
+async def fetch_chat(client: TelegramClient, entity, since: datetime, until: datetime, cfg: Config,
+                     reply_to=None):
+    """Extract d'un chat (ou d'un topic si reply_to) sur [since, until].
 
     Retourne (nom, entries, own_dates) où entries = [(date, ligne, out), ...]
     en ordre chronologique et own_dates = dates des messages envoyés par
@@ -429,7 +441,8 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
     own_dates = []
     total_chars = 0
     async for msg in client.iter_messages(
-            entity, offset_date=until + timedelta(seconds=1),
+            entity, reply_to=reply_to,
+            offset_date=until + timedelta(seconds=1),
             limit=cfg.max_msgs_per_chat):
         if msg.date < since:
             break  # ordre décroissant : tout le reste est hors fenêtre
@@ -495,29 +508,51 @@ async def resolve_chats(client: TelegramClient, cfg: Config, include_ignored: bo
 
 
 async def collect(client: TelegramClient, cfg: Config, since: datetime, until: datetime):
-    """Extract complet de tous les chats sur [since, until], en parallèle
-    (RECAP_PARALLEL). Retourne [(nom, mode, entries, own_dates), ...] —
-    entries non vide seulement."""
+    """Extract complet sur [since, until], en parallèle (RECAP_PARALLEL).
+
+    Groupes forums -> un bloc par TOPIC (section "Groupe › Sujet") ;
+    autres groupes/canaux -> un bloc par chat. Les MP (users) ne sont jamais lus.
+    Retourne [(nom, mode, entries, own_dates), ...] — entries non vide seulement.
+    """
     entities = await resolve_chats(client, cfg)
+    jobs = []  # (nom_affiché, entity, topic_id ou None)
+    for e in entities:
+        title = getattr(e, "title", None) or getattr(e, "username", None) or str(e.id)
+        if getattr(e, "forum", False):
+            try:
+                topics = await list_topics(client, e, cfg.max_topics)
+            except Exception as ex:
+                log.warning("Topics de %s illisibles (%s) -> groupe entier.", title, ex)
+                topics = []
+            if topics:
+                for t in topics:
+                    ttitle = (getattr(t, "title", None) or f"topic {t.id}")[:60]
+                    jobs.append((f"{title} › {ttitle}", e, t.id))
+            else:
+                jobs.append((title, e, None))  # pas de topics -> groupe entier
+        else:
+            jobs.append((title, e, None))
+
     sem = asyncio.Semaphore(cfg.parallel)
 
-    async def one(entity):
+    async def one(job):
+        display, ent, tid = job
         async with sem:
             try:
-                return await fetch_chat(client, entity, since, until, cfg)
+                return job, await fetch_chat(client, ent, since, until, cfg, reply_to=tid)
             except Exception as e:
-                log.warning("Impossible de lire %s : %s", entity, e)  # on continue
+                log.warning("Impossible de lire %s : %s", display, e)  # on continue
                 return None
 
-    results = await asyncio.gather(*(one(e) for e in entities))
+    results = await asyncio.gather(*(one(j) for j in jobs))
     collected = []
-    for entity, res in zip(entities, results):
+    for res in results:
         if not res:
             continue
-        name, entries, own_dates = res
+        (display, ent, _tid), (_fname, entries, own_dates) = res
         if entries:
-            mode = "complet" if any(chat_matches(s, entity) for s in cfg.full_chats) else "sélectif"
-            collected.append((name, mode, entries, own_dates))
+            mode = "complet" if any(chat_matches(s, ent) for s in cfg.full_chats) else "sélectif"
+            collected.append((display, mode, entries, own_dates))
     return collected
 
 

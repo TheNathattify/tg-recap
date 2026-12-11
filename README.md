@@ -245,7 +245,10 @@ tests/              # fixture réaliste + test live hors ligne (51 checks)
 
 ## Comportement et garanties
 
-- **Lecture seule** sur les groupes ; le bot n'est jamais ajouté aux groupes.
+- **Lecture seule** sur les groupes/canaux ; **les MP ne sont jamais lus** (seuls les
+  groupes et canaux sont extraits). Dans les **groupes forum**, l'extract est fait
+  **par topic** (`RECAP_MAX_TOPICS` max) : chaque sujet actif a sa propre section
+  `Groupe › Sujet` dans le récap, avec le mode (complet/sélectif) du groupe.
 - Livraison **uniquement** dans le chat privé du bot avec `MY_USER_ID` (repli : Saved Messages).
 - Liens `https://t.me/c/<id_sans_-100>/<msg_id>` (supergroupes/canaux ; les groupes
   basiques n'ont pas de lien direct — le nom du groupe est alors affiché en clair).
