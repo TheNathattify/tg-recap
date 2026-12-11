@@ -175,26 +175,20 @@ BOT_COMMANDS = [
 async def set_bot_commands(bot, cfg=None):
     """Enregistre les commandes + descriptions du menu '/' (Bot API setMyCommands).
 
-    Scope = chat privé du propriétaire (MY_USER_ID) quand connu : le menu '/'
-    n'apparaît QUE dans le DM avec le bot, et on ne touche pas au scope
-    'default' (ni aux autres scopes configurés dans BotFather)."""
+    Scope = "all private chats" (BotCommandScopeUsers) : le menu '/' n'apparaît
+    QUE dans les DM (jamais dans les groupes/admins), et on ne touche pas au
+    scope 'default' ni aux autres scopes configurés dans BotFather.
+    (Testé contre l'API réelle : scope PeerUser -> PeerIdInvalidError côté bot,
+    BotCommandScopeUsers accepté.)"""
     from telethon.tl import functions as tl_functions, types as tl_types
     cmds = [tl_types.BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
-    oid = get_owner_id(cfg) if cfg is not None else None
-    scope = tl_types.BotCommandScopeDefault()
-    if oid:
-        peer_user = getattr(tl_types, "BotCommandScopePeerUser", None)  # layers récents
-        scope_chat = getattr(tl_types, "BotCommandScopeChat", None)     # layers anciens
-        if peer_user is not None:
-            scope = peer_user(peer=tl_types.InputPeerUser(oid, 0),
-                              user_id=tl_types.InputUser(oid, 0))
-        elif scope_chat is not None:
-            scope = scope_chat(chat_id=oid)
+    scope_cls = (getattr(tl_types, "BotCommandScopeUsers", None)      # layers récents
+                 or getattr(tl_types, "BotCommandScopeAllPrivateChats", None)
+                 or tl_types.BotCommandScopeDefault)
     await bot(tl_functions.bots.SetBotCommandsRequest(
-        scope=scope, lang_code="", commands=cmds))
+        scope=scope_cls(), lang_code="", commands=cmds))
     log.info("Commandes du menu '/' enregistrées (scope=%s) : %s",
-             f"chat privé {oid}" if oid else "default",
-             ", ".join(c for c, _ in BOT_COMMANDS))
+             scope_cls.__name__, ", ".join(c for c, _ in BOT_COMMANDS))
 
 
 # --------------------------------------------------------------------------
