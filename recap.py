@@ -587,15 +587,26 @@ async def collect(client: TelegramClient, cfg: Config, since: datetime, until: d
             jobs.append((title, e, None))
 
     sem = asyncio.Semaphore(cfg.parallel)
+    # Les topics de forum passent par GetRepliesRequest : en parallèle, Telegram
+    # renvoie un flood wait (~30s) à chaque appel. On les sérialise + étale.
+    topic_sem = asyncio.Semaphore(1)
 
     async def one(job):
         display, ent, tid = job
-        async with sem:
-            try:
-                return job, await fetch_chat(client, ent, since, until, cfg, reply_to=tid)
-            except Exception as e:
-                log.warning("Impossible de lire %s : %s", display, e)  # on continue
-                return None
+        is_topic = tid is not None
+        if is_topic:
+            await topic_sem.acquire()
+            await asyncio.sleep(1.2)  # étale les GetRepliesRequest
+        try:
+            async with sem:
+                try:
+                    return job, await fetch_chat(client, ent, since, until, cfg, reply_to=tid)
+                except Exception as e:
+                    log.warning("Impossible de lire %s : %s", display, e)  # on continue
+                    return None
+        finally:
+            if is_topic:
+                topic_sem.release()
 
     results = await asyncio.gather(*(one(j) for j in jobs))
     collected = []
