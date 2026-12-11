@@ -166,6 +166,7 @@ BOT_COMMANDS = [
     ("recap", "Récap : /recap · /recap 08:00 18:30 · /recap 16/05 · /recap 08/05 09:00 10/05 18:30 · /recap 10/05 18:30 = archive"),
     ("stats", "Stats des messages : /stats · /stats 7 · /stats 16/05 · /stats 08/05 10/05"),
     ("historique", "Récaps archivés : sélectionne par boutons cliquables"),
+    ("groupes", "Statut d'analyse des groupes : clique pour changer (⬜ sélectif → 🟦 complet → 🟥 ignoré)"),
 ]
 
 
@@ -460,7 +461,7 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
     return name, (entries or None), own_dates
 
 
-async def resolve_chats(client: TelegramClient, cfg: Config):
+async def resolve_chats(client: TelegramClient, cfg: Config, include_ignored: bool = False):
     if cfg.chats:
         # liste blanche : on résout les identifiants (en parallèle)
         sem = asyncio.Semaphore(cfg.parallel)
@@ -483,6 +484,8 @@ async def resolve_chats(client: TelegramClient, cfg: Config):
             if getattr(ent, "megagroup", False) or getattr(ent, "broadcast", False):
                 entities.append(ent)
     # Groupes à ignorer
+    if include_ignored:
+        return entities
     kept = [e for e in entities
             if not any(chat_matches(spec, e) for spec in cfg.ignore_chats)]
     ignored = len(entities) - len(kept)
@@ -745,6 +748,66 @@ async def deliver(user_client, bot, cfg: Config, recap_md: str, title: str = "�
 
 
 # --------------------------------------------------------------------------
+# Édition live du statut des groupes (commande /groupes, boutons inline)
+# --------------------------------------------------------------------------
+
+MODE_EMOJI = {"sélectif": "⬜", "complet": "🟦", "ignoré": "🟥"}
+NEXT_MODE = {"sélectif": "complet", "complet": "ignoré", "ignoré": "sélectif"}
+
+
+def group_mode(cfg: Config, entity) -> str:
+    if any(chat_matches(s, entity) for s in cfg.ignore_chats):
+        return "ignoré"
+    if any(chat_matches(s, entity) for s in cfg.full_chats):
+        return "complet"
+    return "sélectif"
+
+
+def write_env_key(key: str, value: str) -> None:
+    """Réécrit une ligne KEY=value dans le .env (persistance)."""
+    lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
+    out, done = [], False
+    for line in lines:
+        if line.strip().startswith(key + "="):
+            out.append(f"{key}={value}")
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f"{key}={value}")
+    ENV_FILE.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def update_group_mode(cfg: Config, chat_id, mode: str) -> None:
+    """Met à jour le statut d'un groupe : os.environ + .env + cfg en mémoire."""
+    sid = str(chat_id)
+
+    def edit_list(key, add):
+        cur = [x.strip() for x in os.environ.get(key, "").split(",") if x.strip()]
+        cur = [x for x in cur if x != sid]
+        if add:
+            cur.append(sid)
+        os.environ[key] = ",".join(cur)
+        write_env_key(key, os.environ[key])
+        return cur
+
+    cfg.ignore_chats = edit_list("RECAP_IGNORE_CHATS", mode == "ignoré")
+    cfg.full_chats = edit_list("RECAP_FULL_CHATS", mode == "complet")
+    log.info("Groupe %s -> %s (persisté dans .env)", sid, mode)
+
+
+def group_buttons(entities, cfg: Config):
+    """Boutons inline des groupes avec leur statut actuel ; clic = cycle de statut."""
+    buttons = []
+    for e in entities:
+        mode = group_mode(cfg, e)
+        name = (getattr(e, "title", None) or getattr(e, "username", None) or str(e.id))[:28]
+        buttons.append([Button.inline(f"{MODE_EMOJI[mode]} {name}",
+                                       data=f"grp:{e.id}".encode("utf-8"))])
+    return buttons
+
+
+# --------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------
 
@@ -852,6 +915,7 @@ HELP_TEXT = """📋 Commandes (/recap = analyse ; aucune date dans le futur, max
 /recap 08/05 10/05 — du 08/05 00:00 au 11/05 00:00 (jours entiers, fin exclue)
 /recap 10/05 18:30 — récap ARCHIVÉ du 10/05 à 18h30
 /historique — sélection interactive (boutons) des derniers récaps archivés
+/groupes — statut d'analyse de chaque groupe (clique : ⬜ sélectif → 🟦 complet → 🟥 ignoré), persisté dans .env
 /help — cette aide
 Le récap quotidien part à {at}."""
 
@@ -1103,6 +1167,38 @@ def register_bot_handlers(bot, user_client, cfg: Config):
                                    parse_mode="html", link_preview=False)
         else:
             await event.reply("```\n" + format_stats(rows, since, until, cfg, html=False) + "\n```")
+
+    @bot.on(events.NewMessage(pattern=r"^/groupes\b"))
+    async def _groupes(event):
+        if not allowed(event):
+            return
+        ents = await resolve_chats(user_client, cfg, include_ignored=True)
+        if not ents:
+            await event.reply("Aucun groupe trouvé.")
+            return
+        await event.reply(
+            "👆 Clique sur un groupe pour changer son statut "
+            "(⬜ sélectif → 🟦 complet → 🟥 ignoré → ⬜…) :",
+            buttons=group_buttons(ents, cfg))
+
+    @bot.on(events.CallbackQuery(pattern=re.compile(rb"^grp:-?\d+$")))
+    async def _grp_cb(event):
+        oid = get_owner_id(cfg)
+        if oid is None or event.sender_id != oid:
+            await event.answer("⛔ Ce bot n'est pas pour toi.", alert=True)
+            return
+        chat_id = event.data.decode("utf-8")[4:]
+        ents = await resolve_chats(user_client, cfg, include_ignored=True)
+        ent = next((e for e in ents if str(e.id) == chat_id), None)
+        name = (getattr(ent, "title", None) or chat_id) if ent else chat_id
+        mode = group_mode(cfg, ent) if ent else "sélectif"
+        new_mode = NEXT_MODE[mode]
+        update_group_mode(cfg, chat_id, new_mode)
+        await event.answer(f"{name} → {new_mode}")
+        try:
+            await event.edit(buttons=group_buttons(ents, cfg))
+        except Exception:
+            pass
 
     @bot.on(events.NewMessage(pattern=r"^/(historique|recaps|archives)\b"))
     async def _hist(event):

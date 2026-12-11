@@ -115,6 +115,7 @@ enregistrées automatiquement au démarrage du listener via `setMyCommands`) :
 | `/recap 08/05 10/05` | jours entiers : [08/05 00:00 → 11/05 00:00[ (fin exclue) |
 | `/recap 10/05 18:30` | récap **archivé** du 10/05 à 18h30 (reconverti en HTML à la volée) |
 | `/historique` (alias `/recaps`) | **sélecteur interactif** (boutons inline) des 25 derniers récaps archivés — clique pour recevoir |
+| `/groupes` | **statut d'analyse de chaque groupe** : ⬜ sélectif → 🟦 complet → 🟥 ignoré (clic = cycle). Persisté dans `.env` (`RECAP_FULL_CHATS`/`RECAP_IGNORE_CHATS`), donc aussi pris en compte par le récap auto de 18h30 |
 | `/stats [N\|JJ/MM\|JJ/MM JJ/MM\|HH:MM HH:MM]` | compte les messages à lire sur la période (défaut : 24h) : msgs/groupe, msgs/jour, caractères → estime la taille du prompt et le coût Mistral |
 | `/start` / `/help` | aide |
 
