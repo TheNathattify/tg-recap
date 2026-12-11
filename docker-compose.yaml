@@ -17,6 +17,7 @@ services:
       TZ: Europe/Paris        # heure du récap (RECAP_AT) et des logs
       RECAP_AT: "18:30"       # récap quotidien à 18h30
       LISTEN: "1"             # "1" = un seul process : bot /recap + récap auto ; "0" = one-shots seuls
+      RECAP_UPDATE_CHECK_MIN: "60"   # auto-update : vérif du digest GHCR toutes les 60 min
     volumes:
       # données persistantes : .env, recap_session.session, recap_bot.session,
       # state.json, recaps/
