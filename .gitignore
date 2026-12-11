@@ -1,0 +1,15 @@
+# Secrets
+.env
+
+# Session Telethon (ne JAMAIS versionner)
+*.session
+*.session-journal
+
+# Archives locales et état d'idempotence
+recaps/
+state.json
+
+# Environnement Python
+.venv/
+__pycache__/
+*.pyc

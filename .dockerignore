@@ -1,0 +1,13 @@
+# Ne jamais embarquer de secrets ou de données dans l'image
+.env
+*.session
+*.session-journal
+recaps/
+state.json
+.venv/
+__pycache__/
+*.pyc
+.git/
+BRIEF.md
+README.md
+deploy/

@@ -1,0 +1,18 @@
+# tg-recap-listener.service (optionnel) — mode à la demande /recap
+[Unit]
+Description=tg-recap listener /recap
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=recap
+WorkingDirectory=/opt/tg-recap
+ExecStart=/opt/tg-recap/.venv/bin/python recap.py --listen
+Restart=on-failure
+RestartSec=30
+# persistance de la session :
+StateDirectory=tg-recap
+Environment=SESSION_NAME=/var/lib/tg-recap/recap_session
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+# tg-recap.service — récap quotidien (déclenché par tg-recap.timer)
+[Unit]
+Description=tg-recap récap quotidien
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=recap
+WorkingDirectory=/opt/tg-recap
+ExecStart=/opt/tg-recap/.venv/bin/python recap.py
+# persistance de la session :
+StateDirectory=tg-recap
+Environment=SESSION_NAME=/var/lib/tg-recap/recap_session

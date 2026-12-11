@@ -1,0 +1,7 @@
+# tg-recap.timer — lance tg-recap.service tous les jours à 18h30
+[Timer]
+OnCalendar=*-*-* 18:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,23 @@
+# tg-recap — app custom TrueNAS SCALE
+# L'image est buildée et poussée automatiquement sur GHCR à chaque push GitHub
+# (voir .github/workflows/build-push.yml). Aucun secret dans l'image
+# (.dockerignore exclut .env, *.session, recaps/, state.json).
+#
+# Déploiement : Apps → Custom App → coller ce fichier.
+# Mise à jour : push sur GitHub → nouvelle image → bouton "Update" de l'app
+# dans TrueNAS (ou en Shell : docker pull ghcr.io/<user>/<repo>:latest puis restart).
+name: tg-recap
+
+services:
+  tg-recap:
+    image: ghcr.io/<ton-username>/<nom-du-repo>:latest
+    restart: unless-stopped
+    environment:
+      RECAP_DATA_DIR: /data
+      TZ: Europe/Paris        # heure du récap (RECAP_AT) et des logs
+      RECAP_AT: "18:30"       # récap quotidien à 18h30
+      LISTEN: "1"             # "1" = bot /recap actif aussi, "0" = quotidien seul
+    volumes:
+      # données persistantes : .env, recap_session.session, recap_bot.session,
+      # state.json, recaps/
+      - /mnt/<pool>/apps/tg-recap/data:/data

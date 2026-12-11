@@ -1,0 +1,1154 @@
+#!/usr/bin/env python3
+"""
+tg-recap — Récap de tes groupes Telegram par Mistral AI, livré dans le chat
+privé d'un bot Telegram (le bot n'est JAMAIS ajouté aux groupes).
+
+Modes :
+  python recap.py                          -> récap sur la fenêtre par défaut (voir ci-dessous)
+  python recap.py --from 08:00 --to 14:00  -> récap entre deux heures aujourd'hui
+  python recap.py --dry-run                -> affiche le récap en terminal, n'envoie rien
+  python recap.py --login                  -> login interactif Telethon (une seule fois)
+  python recap.py --listen                -> bot actif en privé : /recap, /recap 08:00 18:30, /help
+
+Fenêtre par défaut : on fait l'extract COMPLET de tous les chats entre hier
+à RECAP_AT (18h30 la veille) et maintenant ; dans cet extract, tous TES
+messages sont repérés et l'ancre = ton dernier message avant 8h00. Si tu
+n'as rien envoyé avant 8h00 (ou pas du tout), fallback = hier 18h30.
+
+Lecture : ta propre session Telethon (lecture seule sur les groupes).
+Livraison : un bot Telegram (TG_BOT_TOKEN, créé via @BotFather) qui ne parle
+qu'à toi (MY_USER_ID) en message privé. Sans TG_BOT_TOKEN, repli sur tes
+Saved Messages. Archive Markdown dans recaps/ dans tous les cas.
+"""
+
+import argparse
+import asyncio
+import html as html_mod
+import json
+import logging
+import os
+import re
+import sys
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from telethon import TelegramClient, events
+
+try:
+    from telethon import Button
+except ImportError:  # selon les versions de Telethon
+    from telethon.tl.custom import Button
+
+BASE_DIR = Path(__file__).resolve().parent
+# RECAP_DATA_DIR (variable d'environnement réelle, ex. conteneur Docker) :
+# déporte .env, state.json, recaps/ et les sessions vers un volume persistant.
+DATA_DIR = Path(os.environ.get("RECAP_DATA_DIR") or BASE_DIR)
+ENV_FILE = DATA_DIR / ".env"
+STATE_FILE = DATA_DIR / "state.json"
+ARCHIVE_DIR = DATA_DIR / "recaps"
+
+# Limite réelle Telegram : 4096 caractères par message. On découpe à 4000
+# pour laisser une marge au préfixe "📋 Récap (i/n)".
+TELEGRAM_MSG_LIMIT = 4096
+SPLIT_LIMIT = 4000
+
+# Retry API Mistral (backoff exponentiel 2s, 4s).
+MISTRAL_ATTEMPTS = 3
+
+# Heure du récap quotidien et heure de coupure pour l'ancre ("avant 8h00").
+DEFAULT_RECAP_AT = "18:30"
+ANCHOR_HOUR = 8
+
+log = logging.getLogger("tg-recap")
+
+
+# --------------------------------------------------------------------------
+# Configuration — charge .env (pas besoin de python-dotenv)
+# --------------------------------------------------------------------------
+
+def load_env(path: Path = ENV_FILE) -> None:
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+def _csv(name: str):
+    return [c.strip() for c in os.environ.get(name, "").split(",") if c.strip()]
+
+
+class Config:
+    """Configuration validée ; quitte proprement si des secrets manquent."""
+
+    REQUIRED = ("TG_API_ID", "TG_API_HASH", "MISTRAL_API_KEY")
+
+    def __init__(self):
+        load_env()
+        missing = [k for k in self.REQUIRED if not os.environ.get(k)]
+        if missing:
+            sys.exit(
+                "Variables manquantes : " + ", ".join(missing)
+                + f" — renseigne-les dans {ENV_FILE} (voir .env.example)."
+            )
+        self.tg_api_id = int(os.environ["TG_API_ID"])
+        self.tg_api_hash = os.environ["TG_API_HASH"]
+        self.mistral_api_key = os.environ["MISTRAL_API_KEY"]
+
+        # Bot de livraison (chat privé uniquement, jamais dans les groupes).
+        self.bot_token = os.environ.get("TG_BOT_TOKEN", "")
+        self.bot_session = str(DATA_DIR / "recap_bot.session")
+
+        # Groupes : RECAP_CHATS = liste blanche (vide = tous les groupes/canaux
+        # avec activité) ; RECAP_IGNORE_CHATS = ignorés ; RECAP_FULL_CHATS =
+        # résumés en mode "complet" (tout), les autres en mode "sélectif".
+        # Chaque entrée : @username, ID numérique (-100...), ou titre exact.
+        self.chats = _csv("RECAP_CHATS")
+        self.ignore_chats = _csv("RECAP_IGNORE_CHATS")
+        self.full_chats = _csv("RECAP_FULL_CHATS")
+
+        self.my_user_id = os.environ.get("MY_USER_ID")  # ton ID : seul toi peux commander le bot
+        # Modèle par défaut si l'extract rentre dans son contexte, sinon modèle
+        # "big" (contexte plus grand, plus cher). Ex. small=256k, large=1M tokens.
+        self.model = os.environ.get("MISTRAL_MODEL", "mistral-small-latest")
+        self.model_big = os.environ.get("MISTRAL_MODEL_BIG", "mistral-large-latest")
+        self.ctx_default = int(os.environ.get("MISTRAL_CTX_DEFAULT", "256000"))
+        self.ctx_big = int(os.environ.get("MISTRAL_CTX_BIG", "1000000"))
+        self.mistral_reserve = int(os.environ.get("MISTRAL_RESERVE_TOKENS", "8000"))  # system + sortie
+        self.max_msgs_per_chat = int(os.environ.get("RECAP_MAX_MSGS", "1500"))
+        self.max_chars_per_chat = int(os.environ.get("RECAP_MAX_CHARS", "120000"))
+        # /stats : plafond de messages parcourus par chat pour le comptage.
+        self.stats_max = int(os.environ.get("RECAP_STATS_MAX", "20000"))
+        self.timezone = os.environ.get("RECAP_TZ", "Europe/Paris")
+        self.recap_at = os.environ.get("RECAP_AT", DEFAULT_RECAP_AT)
+        # Nb de chats lus en parallèle (extract + stats).
+        self.parallel = max(1, int(os.environ.get("RECAP_PARALLEL", "5")))
+
+        session = os.environ.get("SESSION_NAME", "recap_session")
+        # Path("/a") / "/b" == "/b" : compatible avec un SESSION_NAME absolu.
+        self.session = str(DATA_DIR / session)
+
+    @property
+    def session_file(self) -> Path:
+        return Path(self.session + ".session")
+
+
+def make_user_client(cfg: Config) -> TelegramClient:
+    """Client sur TON compte (lecture seule des groupes)."""
+    # flood_sleep_threshold : Telethon attend au lieu de lever FloodWait sur les gros scans.
+    return TelegramClient(cfg.session, cfg.tg_api_id, cfg.tg_api_hash,
+                          flood_sleep_threshold=60)
+
+
+def make_bot_client(cfg: Config):
+    """Client du bot de livraison (chat privé uniquement), ou None sans token."""
+    if not cfg.bot_token:
+        return None
+    # Telethon accepte un token de bot à la place de api_hash.
+    return TelegramClient(cfg.bot_session, cfg.tg_api_id, cfg.bot_token,
+                           flood_sleep_threshold=60)
+
+
+# --------------------------------------------------------------------------
+# État persistant (state.json) : owner du bot + dernier récap envoyé
+# --------------------------------------------------------------------------
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def get_owner_id(cfg: Config):
+    """ID Telegram autorisé à parler au bot : MY_USER_ID, sinon owner appris au /start."""
+    if cfg.my_user_id:
+        return int(cfg.my_user_id)
+    return load_state().get("owner_id")
+
+
+def ensure_owner(cfg: Config, sender_id: int, raw_text: str):
+    """Retourne l'owner_id si sender_id est autorisé, sinon None.
+    Sans MY_USER_ID, le premier /start verrouille le bot sur cet utilisateur."""
+    oid = get_owner_id(cfg)
+    if oid is not None:
+        return oid if sender_id == oid else None
+    if raw_text.strip().startswith("/start"):
+        state = load_state()
+        state["owner_id"] = sender_id
+        save_state(state)
+        log.warning("Bot verrouillé sur l'utilisateur %s — fixe MY_USER_ID dans .env pour ne plus dépendre de ça.", sender_id)
+        return sender_id
+    return None
+
+
+# --------------------------------------------------------------------------
+# Prompts
+# --------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """Tu es l'assistant de récapitulation Telegram de {owner}.
+On te fournit, pour chaque groupe, les messages de la période au format :
+[id] heure - Pseudo: texte <lien>
+Chaque groupe est annoté d'un mode : [complet] ou [sélectif].
+
+Rédige un récap en Markdown, en français, structuré ainsi :
+
+## <Nom du groupe> ([mode])
+- **<Sujet / fil de discussion>** : 1 à 3 phrases résumant les échanges.
+  Si un point mérite d'être lu ou mérite une réponse, cite le lien du message
+  clé au format [msg](https://t.me/c/<id>/<message_id>) en reprenant
+  EXACTEMENT l'id fourni entre crochets.
+- Termine chaque groupe par exactement une de ces deux lignes :
+  → À lire / répondre : <quoi et lien>
+  → Rien d'urgent.
+
+Règles strictes :
+- Mode [complet] (ex. le groupe de l'asso de {owner}) : résume TOUTES les
+  conversations, même courtes — {owner} y est impliqué à 100%.
+- Mode [sélectif] : ne retiens que ce qui mérite une lecture/réponse ou un
+  sujet vraiment intéressant ; ignore le bavardage sans substance.
+- Un lien [msg](...) doit TOUJOURS utiliser un id présent dans les messages
+  fournis. N'invente jamais d'id, de lien, de pseudo ou de fait.
+- Mets en tête du récap les groupes contenant "À lire / répondre".
+- Signale explicitement si {owner} est cité, interpelé (pseudo, diminutif
+  évident, réponse à son message) ou si une question lui est directement posée.
+- Reste factuel et compact."""
+
+USER_PROMPT = """Voici les messages du {from_h} au {to_h} ({hours} h).
+{owner} est le propriétaire du compte.
+
+{contexte}"""
+
+
+# --------------------------------------------------------------------------
+# Fenêtres temporelles
+# --------------------------------------------------------------------------
+
+def parse_hhmm(s: str) -> time:
+    try:
+        h, m = s.split(":")
+        h, m = int(h), int(m)
+    except ValueError:
+        raise ValueError(f"heure invalide {s!r} (attendu HH:MM, ex. 08:00)")
+    if not (0 <= h < 24 and 0 <= m < 60):
+        raise ValueError(f"heure invalide {s!r} (attendu HH:MM, ex. 08:00)")
+    return time(h, m)
+
+
+def resolve_day(day, today: date) -> date:
+    """(jour, mois, année|None) -> date. Année None = année en cours, avec
+    repli sur l'année précédente si la date est dans le futur (31/12 vu en
+    janvier -> 31/12 de l'an dernier)."""
+    d, mo, y = day
+    year = y or today.year
+    dt = date(year, mo, d)  # lève ValueError si invalide
+    if y is None and dt > today:
+        dt = date(year - 1, mo, d)
+    return dt
+
+
+def explicit_window(cfg: Config, now: datetime, from_s: str, to_s: str,
+                    from_day=None, to_day=None):
+    """Fenêtre explicite (heure locale).
+
+    - Sans dates : les deux heures aujourd'hui ; si début > fin, c'est une
+      fenêtre de nuit -> début HIER, fin AUJOURD'HUI (ex. 22:00 06:00).
+    - Avec dates (JJ/MM[/AAAA]) : datetime complet, ex. week-end complet
+      08/05 09:00 -> 10/05 18:30. Si fin < début, la fin est décalée d'un jour.
+    """
+    tz = ZoneInfo(cfg.timezone)
+    local = now.astimezone(tz)
+    today = local.date()
+    fd = resolve_day(from_day, today) if from_day else today
+    td = resolve_day(to_day, today) if to_day else today
+    f = datetime.combine(fd, parse_hhmm(from_s), tzinfo=tz)
+    t = datetime.combine(td, parse_hhmm(to_s), tzinfo=tz)
+    now_utc = now.astimezone(timezone.utc)
+    if t < f:
+        if from_day is None and to_day is None:
+            f -= timedelta(days=1)  # fenêtre de nuit : début hier, fin aujourd'hui
+        elif to_day is not None and from_day != to_day:
+            # deux dates incohérentes (ex. 18/12 05/01 vu le 20/12) : on ne peut
+            # pas demander de date future -> le DÉBUT repasse à l'année précédente
+            fd = date(fd.year - 1, fd.month, fd.day)
+            f = datetime.combine(fd, parse_hhmm(from_s), tzinfo=tz)
+            while t <= f:
+                t += timedelta(days=1)
+        else:
+            while t <= f:  # même date, heures inversées : la fin passe au lendemain
+                t += timedelta(days=1)
+    elif f > now_utc:
+        f -= timedelta(days=1)  # début dans le futur aujourd'hui -> fenêtre d'hier
+    # jamais de futur : début et fin au maximum "maintenant"
+    f_utc = min(f, now_utc).astimezone(timezone.utc)
+    t_utc = min(t, now_utc).astimezone(timezone.utc)
+    if t_utc < f_utc:
+        t_utc = f_utc
+    return f_utc, t_utc
+
+
+def provisional_since(cfg: Config, now: datetime) -> datetime:
+    """Début de l'extract complet (et fallback) : hier à l'heure du récap
+    (RECAP_AT, ex. 18h30 la veille)."""
+    tz = ZoneInfo(cfg.timezone)
+    rt = parse_hhmm(cfg.recap_at)
+    local = now.astimezone(tz)
+    return (local.replace(hour=rt.hour, minute=rt.minute, second=0, microsecond=0)
+            - timedelta(days=1)).astimezone(timezone.utc)
+
+
+def anchor_cutoff(cfg: Config, now: datetime) -> datetime:
+    """Coupure 'avant 8h00' aujourd'hui (heure locale) ; si le run a lieu
+    avant 8h00, la coupure est 'maintenant'."""
+    tz = ZoneInfo(cfg.timezone)
+    local = now.astimezone(tz)
+    c = local.replace(hour=ANCHOR_HOUR, minute=0, second=0, microsecond=0)
+    if c > local:
+        c = local
+    return c.astimezone(timezone.utc)
+
+
+def apply_anchor(collected, cfg: Config, now: datetime):
+    """Ancre depuis l'extract complet : parmi tous les messages envoyés par
+    l'utilisateur dans l'extract, l'ancre = le dernier avant 8h00.
+
+    Retourne (since, collected filtré à [ancre, fin]). Si aucun message de
+    l'utilisateur n'est avant 8h00 (ou pas du tout) : fallback = hier RECAP_AT.
+    """
+    prov = provisional_since(cfg, now)
+    cutoff = anchor_cutoff(cfg, now)
+    tz = ZoneInfo(cfg.timezone)
+    own = [d for (_, _, _, own_dates) in collected for d in own_dates]
+    before = [d for d in own if d < cutoff]
+    if not before:
+        log.info("Aucun de tes messages avant %dh00 dans l'extract : ancre = hier %s (repli).",
+                 ANCHOR_HOUR, prov.astimezone(tz).strftime("%d/%m %H:%M"))
+        return prov, collected
+    anchor = max(before)
+    log.info("Ancre : ton dernier message avant %dh00 = %s",
+             ANCHOR_HOUR, anchor.astimezone(tz).strftime("%d/%m %H:%M"))
+    kept_all = []
+    for name, mode, entries, own_dates in collected:
+        kept = [(d, l, o) for (d, l, o) in entries if d >= anchor]
+        if kept:
+            kept_all.append((name, mode, kept, own_dates))
+    return anchor, kept_all
+
+
+# --------------------------------------------------------------------------
+# Collecte
+# --------------------------------------------------------------------------
+
+def message_link(chat_id, msg_id) -> str:
+    """Lien direct vers un message (supergroupes/canaux uniquement)."""
+    if chat_id is None:
+        return ""
+    cid = str(chat_id)
+    if cid.startswith("-100"):
+        return f"https://t.me/c/{cid[4:]}/{msg_id}"
+    return ""  # groupes basiques : pas de lien par message
+
+
+def chat_matches(spec: str, entity) -> bool:
+    """Match un sélecteur (@username, ID, ou titre exact, insensible à la casse)."""
+    s = spec.lower().lstrip("@")
+    uname = (getattr(entity, "username", None) or "").lower().lstrip("@")
+    title = (getattr(entity, "title", None) or "").lower()
+    sid = str(getattr(entity, "id", ""))
+    return s in (uname, sid, title)
+
+
+async def fetch_chat(client: TelegramClient, entity, since: datetime, until: datetime, cfg: Config):
+    """Extract d'un chat sur [since, until].
+
+    Retourne (nom, entries, own_dates) où entries = [(date, ligne, out), ...]
+    en ordre chronologique et own_dates = dates des messages envoyés par
+    l'utilisateur (pour l'ancre). entries = None si rien dans la fenêtre.
+    Borné à RECAP_MAX_MSGS messages et RECAP_MAX_CHARS caractères PAR CHAT.
+
+    Approche sûre : on itère depuis `until` vers le passé (offset_date),
+    on ne garde que les messages dans [since, until], puis on inverse.
+    offset_date permet de viser une fenêtre passée (vacances, week-end…),
+    pas seulement les MAX derniers messages du chat.
+    """
+    name = (getattr(entity, "title", None)
+            or getattr(entity, "username", None)
+            or str(entity))
+    entries = []   # (date, ligne, out)
+    own_dates = []
+    total_chars = 0
+    async for msg in client.iter_messages(
+            entity, offset_date=until + timedelta(seconds=1),
+            limit=cfg.max_msgs_per_chat):
+        if msg.date < since:
+            break  # ordre décroissant : tout le reste est hors fenêtre
+        if msg.date >= until:
+            continue  # borne de fin EXCLUSIVE : fenêtre [since, until[
+        if msg.action or (not msg.text and not msg.media):
+            continue
+        if total_chars >= cfg.max_chars_per_chat:
+            log.warning("Chat %s tronqué à %d caractères.", name, total_chars)
+            break
+        who = msg.sender
+        pseudo = (getattr(who, "username", None)
+                  or (getattr(who, "first_name", "") or "").strip()
+                  or "inconnu")
+        hour = msg.date.astimezone(ZoneInfo(cfg.timezone)).strftime("%H:%M")
+        text = (msg.text or "").replace("\n", " ")
+        if msg.media:
+            text = (text + " [média]").strip()
+        if len(text) > 400:
+            text = text[:400] + "…"
+        link = message_link(getattr(entity, "id", None), msg.id)
+        suffix = f" <{link}>" if link else ""
+        total_chars += len(text)
+        entries.append((msg.date, f"[{msg.id}] {hour} - {pseudo}: {text}{suffix}",
+                        bool(msg.out)))
+        if msg.out:
+            own_dates.append(msg.date)
+    entries.reverse()  # ordre chronologique
+    return name, (entries or None), own_dates
+
+
+async def resolve_chats(client: TelegramClient, cfg: Config):
+    if cfg.chats:
+        # liste blanche : on résout les identifiants (en parallèle)
+        sem = asyncio.Semaphore(cfg.parallel)
+
+        async def resolve(chat):
+            async with sem:
+                try:
+                    return await client.get_entity(chat)
+                except Exception as e:
+                    log.warning("Chat %s introuvable : %s", chat, e)
+                    return None
+
+        entities = [e for e in await asyncio.gather(*(resolve(c) for c in cfg.chats))
+                    if e is not None]
+    else:
+        # tous les groupes/canaux : les dialogs ont déjà l'entité
+        entities = []
+        async for dialog in client.iter_dialogs():
+            ent = dialog.entity
+            if getattr(ent, "megagroup", False) or getattr(ent, "broadcast", False):
+                entities.append(ent)
+    # Groupes à ignorer
+    kept = [e for e in entities
+            if not any(chat_matches(spec, e) for spec in cfg.ignore_chats)]
+    ignored = len(entities) - len(kept)
+    if ignored:
+        log.info("%d groupe(s) ignoré(s) (RECAP_IGNORE_CHATS).", ignored)
+    return kept
+
+
+async def collect(client: TelegramClient, cfg: Config, since: datetime, until: datetime):
+    """Extract complet de tous les chats sur [since, until], en parallèle
+    (RECAP_PARALLEL). Retourne [(nom, mode, entries, own_dates), ...] —
+    entries non vide seulement."""
+    entities = await resolve_chats(client, cfg)
+    sem = asyncio.Semaphore(cfg.parallel)
+
+    async def one(entity):
+        async with sem:
+            try:
+                return await fetch_chat(client, entity, since, until, cfg)
+            except Exception as e:
+                log.warning("Impossible de lire %s : %s", entity, e)  # on continue
+                return None
+
+    results = await asyncio.gather(*(one(e) for e in entities))
+    collected = []
+    for entity, res in zip(entities, results):
+        if not res:
+            continue
+        name, entries, own_dates = res
+        if entries:
+            mode = "complet" if any(chat_matches(s, entity) for s in cfg.full_chats) else "sélectif"
+            collected.append((name, mode, entries, own_dates))
+    return collected
+
+
+# --------------------------------------------------------------------------
+# Résumé via Mistral (avec retry + backoff)
+# --------------------------------------------------------------------------
+
+def pick_model(cfg: Config, contexte_chars: int):
+    """Choisit le modèle selon la taille de l'extract : modèle par défaut s'il
+    rentre dans son contexte, sinon modèle 'big', sinon erreur (découper)."""
+    est = contexte_chars // 4 + cfg.mistral_reserve  # ~4 caractères/token
+    if est <= cfg.ctx_default:
+        return cfg.model, est
+    if est <= cfg.ctx_big:
+        log.warning("Extract ~%d tokens > contexte de %s (%d) -> modèle big %s.",
+                    est, cfg.model, cfg.ctx_default, cfg.model_big)
+        return cfg.model_big, est
+    raise RuntimeError(
+        f"Extract trop gros (~{est} tokens) même pour {cfg.model_big} "
+        f"({cfg.ctx_big} tokens) : réduis la fenêtre (ex. /recap par jour) "
+        f"ou monte RECAP_MAX_CHARS/RECAP_MAX_MSGS."
+    )
+
+
+async def summarize(client: TelegramClient, cfg: Config, collected, since: datetime, until: datetime):
+    """Retourne (recap_markdown, modèle_utilisé, tokens_estimés)."""
+    me = await client.get_me()
+    owner = me.username or (me.first_name or "moi")
+    tz = ZoneInfo(cfg.timezone)
+    hours = (until - since).total_seconds() / 3600
+
+    blocks = []
+    for name, mode, entries, _own in collected:
+        lines = [line for (_d, line, _o) in entries]
+        blocks.append(f"### Groupe : {name} [{mode}]\n" + "\n".join(lines))
+    contexte = "\n\n".join(blocks)
+
+    model, est_tokens = pick_model(cfg, len(contexte))
+    log.info("Modèle retenu : %s (~%d tokens estimés pour l'extract).", model, est_tokens)
+
+    from mistralai import Mistral
+    mistral = Mistral(api_key=cfg.mistral_api_key)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT.format(owner=owner)},
+        {"role": "user",
+         "content": USER_PROMPT.format(
+             from_h=since.astimezone(tz).strftime("%d/%m %H:%M"),
+             to_h=until.astimezone(tz).strftime("%d/%m %H:%M"),
+             hours=f"{hours:g}", owner=owner, contexte=contexte)},
+    ]
+
+    last_err = None
+    for attempt in range(1, MISTRAL_ATTEMPTS + 1):
+        try:
+            resp = await asyncio.to_thread(
+                mistral.chat.complete,
+                model=model, messages=messages, temperature=0.3,
+            )
+            return resp.choices[0].message.content or "", model, est_tokens
+        except Exception as e:
+            last_err = e
+            log.warning("API Mistral en échec (tentative %d/%d) : %s",
+                        attempt, MISTRAL_ATTEMPTS, e)
+            if attempt < MISTRAL_ATTEMPTS:
+                await asyncio.sleep(2 ** attempt)  # backoff : 2s, 4s
+    raise RuntimeError(
+        f"API Mistral indisponible après {MISTRAL_ATTEMPTS} tentatives : {last_err}"
+    )
+
+
+# --------------------------------------------------------------------------
+# Formatage + livraison
+# --------------------------------------------------------------------------
+
+# Archive disque : Markdown tel quel. Livraison Telegram : HTML (parse_mode
+# "html" du Bot API) pour un vrai rendu gras + liens cliquables. Pas de titres
+# en HTML Telegram : les titres Markdown deviennent du gras.
+
+TITLE_RE = re.compile(r"^#{1,6}\s+(.+)$", re.M)
+BOLD_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__", re.S)
+LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
+
+
+def md_for_telegram(text: str) -> str:
+    """Markdown legacy Telethon (repli Saved Messages) : titres -> gras."""
+    return TITLE_RE.sub(r"**\1**", text)
+
+
+def md_to_html(text: str) -> str:
+    """Markdown -> HTML Telegram (parse_mode='html'). Échappe d'abord le HTML."""
+    t = html_mod.escape(text, quote=False)
+    t = TITLE_RE.sub(lambda m: f"<b>{m.group(1)}</b>", t)
+    t = BOLD_RE.sub(lambda m: f"<b>{m.group(1) or m.group(2)}</b>", t)
+    t = LINK_RE.sub(r'<a href="\2">\1</a>', t)
+    t = re.sub(r"(?m)^\s*-\s+", "• ", t)  # puces -> "• " (texte)
+    return t
+
+
+def _cut_point(line: str, limit: int) -> int:
+    """Dernier espace avant `limit` qui ne soit pas à l'intérieur d'une balise
+    HTML (<...>) — évite de couper un <a href="..."> en deux."""
+    cut = line.rfind(" ", 0, limit)
+    while cut > 0 and line[:cut].count("<") != line[:cut].count(">"):
+        cut = line.rfind(" ", 0, cut)
+    return cut if cut > 0 else limit
+
+
+def split_message(text: str, limit: int = SPLIT_LIMIT):
+    """Découpe `text` en morceaux de <= `limit` caractères.
+
+    Coupe d'abord sur les sauts de ligne ; une ligne trop longue est coupée à
+    la dernière espace hors balise avant la limite.
+    """
+    parts = []
+    current = ""
+    for line in text.splitlines():
+        while len(line) > limit:
+            cut = _cut_point(line, limit)
+            parts.append(line[:cut])
+            line = line[cut:].lstrip()
+        if len(current) + len(line) + 1 > limit:
+            if current:
+                parts.append(current)
+            current = ""
+        current += line + "\n"
+    if current:
+        parts.append(current)
+    return parts
+
+
+async def send_text(user_client, bot, cfg: Config, text: str, html: bool = True):
+    """Envoie un message court : chat privé du bot (HTML) si possible, sinon Saved Messages."""
+    oid = get_owner_id(cfg)
+    if bot is not None and oid:
+        await bot.send_message(oid, text, parse_mode="html" if html else None,
+                               link_preview=False)
+    else:
+        target = int(cfg.my_user_id) if cfg.my_user_id else "me"
+        await user_client.send_message(target, text, link_preview=False)
+
+
+async def deliver(user_client, bot, cfg: Config, recap_md: str, title: str = "📋 Récap"):
+    """Envoie le récap : chat privé du bot en HTML, repli Saved Messages en Markdown."""
+    oid = get_owner_id(cfg)
+    if bot is not None and oid:
+        chunks = split_message(md_to_html(recap_md), SPLIT_LIMIT) or [""]
+        for i, chunk in enumerate(chunks, 1):
+            prefix = (f"{title} ({i}/{len(chunks)})\n\n" if len(chunks) > 1
+                      else f"{title}\n\n")
+            msg = prefix + chunk.strip()
+            if len(msg) > TELEGRAM_MSG_LIMIT:
+                raise RuntimeError(f"Message trop long ({len(msg)} > {TELEGRAM_MSG_LIMIT})")
+            await bot.send_message(oid, msg, parse_mode="html", link_preview=False)
+        log.info("Récap envoyé dans le chat privé du bot (%d message(s)).", len(chunks))
+    else:
+        target = int(cfg.my_user_id) if cfg.my_user_id else "me"
+        chunks = split_message(md_for_telegram(recap_md), SPLIT_LIMIT) or [""]
+        for i, chunk in enumerate(chunks, 1):
+            prefix = (f"{title} ({i}/{len(chunks)})\n\n" if len(chunks) > 1
+                      else f"{title}\n\n")
+            msg = prefix + chunk.strip()
+            if len(msg) > TELEGRAM_MSG_LIMIT:
+                raise RuntimeError(f"Message trop long ({len(msg)} > {TELEGRAM_MSG_LIMIT})")
+            await user_client.send_message(target, msg, link_preview=False)
+        log.info("Récap envoyé dans les Saved Messages (%d message(s)).", len(chunks))
+
+
+# --------------------------------------------------------------------------
+# Orchestration
+# --------------------------------------------------------------------------
+
+class Reporter:
+    """Progression des étapes : toujours en log ; + message Telegram si un
+    canal d'envoi est fourni (chat privé du bot pendant un /recap)."""
+
+    def __init__(self, send=None):
+        self._send = send  # callable async (str) -> None
+
+    async def step(self, n: int, total: int, text: str):
+        log.info("Étape %d/%d — %s", n, total, text)
+        if self._send is not None:
+            try:
+                await self._send(f"⏳ Étape {n}/{total} — {text}")
+            except Exception as e:
+                log.warning("Envoi de la progression impossible : %s", e)
+
+
+async def prepare_window(user_client, cfg: Config, now: datetime, from_s=None, to_s=None,
+                       from_day=None, to_day=None, reporter: Reporter = None):
+    """Retourne (since, until, collected).
+
+    - --from/--to (+ --from-date/--to-date) : fenêtre explicite.
+    - défaut : extract COMPLET entre hier RECAP_AT et now, puis ancre sur tes
+      propres messages de l'extract (dernier avant 8h00, fallback hier RECAP_AT).
+    """
+    reporter = reporter or Reporter()
+    if from_s and to_s:
+        since, until = explicit_window(cfg, now, from_s, to_s, from_day, to_day)
+        tz = ZoneInfo(cfg.timezone)
+        await reporter.step(1, 4, "récupération des messages "
+                              f"({since.astimezone(tz):%d/%m %H:%M} → {until.astimezone(tz):%d/%m %H:%M})…")
+        collected = await collect(user_client, cfg, since, until)
+        await reporter.step(2, 4, "analyse : fenêtre explicite (pas d'ancre)")
+        return since, until, collected
+    until = now
+    prov = provisional_since(cfg, now)
+    await reporter.step(1, 4, f"récupération de l'extract complet (depuis hier {cfg.recap_at})…")
+    collected = await collect(user_client, cfg, prov, until)
+    await reporter.step(2, 4, "analyse de l'extract : recherche de ton dernier message avant 8h00…")
+    since, collected = apply_anchor(collected, cfg, now)
+    return since, until, collected
+
+
+# Vitesse de lecture silencieuse moyenne pour l'estimation "temps de lecture".
+READING_WPM = 200
+
+
+def extract_stats(collected):
+    """Stats de l'extract : (nb messages, nb mots, minutes de lecture ~)."""
+    msgs = sum(len(entries) for (_, _, entries, _) in collected)
+    words = sum(len(line.split())
+                for (_, _, entries, _) in collected for (_, line, _) in entries)
+    return msgs, words, words / READING_WPM
+
+
+async def run_window(user_client, bot, cfg: Config, since: datetime, until: datetime,
+                     collected, dry_run: bool = False, reporter: Reporter = None):
+    reporter = reporter or Reporter()
+    tz = ZoneInfo(cfg.timezone)
+    label = f"{since.astimezone(tz):%d/%m %H:%M} → {until.astimezone(tz):%H:%M}"
+    if not collected:
+        msg = f"📋 Rien de nouveau à résumer ({label})."
+        if dry_run:
+            print(msg)
+        else:
+            await send_text(user_client, bot, cfg, msg)
+        return
+    log.info("%d groupe(s) à résumer (%s).", len(collected), label)
+    await reporter.step(3, 4, "récap par l'IA (Mistral : choix du modèle selon la taille de l'extract)…")
+    recap, model_used, est_tokens = await summarize(user_client, cfg, collected, since, until)
+
+    # Stats du récap : nb messages, nb mots, temps de lecture normale estimé.
+    msgs, words, minutes = extract_stats(collected)
+    stats_line = (f"📊 {msgs} messages · {words} mots · lecture normale ~{minutes:.0f} min"
+                  f" · fenêtre {label} · modèle {model_used} (~{est_tokens} tokens)")
+    log.info(stats_line)
+    await reporter.step(4, 4, "finalisation : archive Markdown + conversion + envoi…")
+
+    if dry_run:
+        print(recap)
+        print(stats_line)
+    else:
+        # Archive Markdown complète (avec liens t.me/c/...) + footer stats
+        ARCHIVE_DIR.mkdir(exist_ok=True)
+        stamp = until.astimezone(tz).strftime("%Y-%m-%d_%H%M")
+        (ARCHIVE_DIR / f"recap_{stamp}.md").write_text(
+            recap + "\n\n---\n" + stats_line + "\n", encoding="utf-8")
+        await deliver(user_client, bot, cfg, recap)
+        await send_text(user_client, bot, cfg, stats_line)
+        state = load_state()
+        state["last_run"] = until.isoformat()
+        save_state(state)
+
+
+HELP_TEXT = """📋 Commandes (/recap = analyse ; aucune date dans le futur, max = maintenant) :
+/stats [N | JJ/MM | JJ/MM JJ/MM | HH:MM HH:MM] — compte les messages à lire sur la période (défaut : 24h), pour estimer taille/coût du récap :
+/recap — fenêtre par défaut (ancre = ton dernier message avant 8h00 ; repli : hier {at})
+/recap 16/05 — TOUTE la journée du 16/05 [00:00 → 17/05 00:00[
+/recap 08:00 18:30 — aujourd'hui 08:00 → 18:30 (si début > fin : début HIER, fin AUJOURD'HUI, ex. 22:00 06:00 = cette nuit)
+/recap 08/05 09:00 18:30 — le 08/05 de 09:00 à 18:30
+/recap 08/05 09:00 10/05 18:30 — du 08/05 09:00 au 10/05 18:30 (JJ/MM[/AAAA], week-end…)
+/recap 08/05 10/05 — du 08/05 00:00 au 11/05 00:00 (jours entiers, fin exclue)
+/recap 10/05 18:30 — récap ARCHIVÉ du 10/05 à 18h30
+/historique — sélection interactive (boutons) des derniers récaps archivés
+/help — cette aide
+Le récap quotidien part à {at}."""
+
+TOKEN_TIME = r"\d{1,2}:\d{2}"
+TOKEN_DATE = r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?"
+
+
+def parse_date(s: str):
+    """'JJ/MM' ou 'JJ/MM/AAAA' -> (jour, mois, année|None)."""
+    m = re.fullmatch(TOKEN_DATE, s)
+    if not m:
+        raise ValueError(f"date invalide {s!r} (attendu JJ/MM ou JJ/MM/AAAA)")
+    d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
+    year = int(y) if y else None
+    if year is not None and year < 100:
+        year += 2000
+    return (d, mo, year)
+
+
+def parse_recap_arg(arg: str):
+    """Analyse l'argument de /recap :
+    ''                              -> ('window', None, None, None, None)  (défaut)
+    '08:00 18:30'                   -> ('window', from, to, None, None)       (aujourd'hui)
+    '16/05'                         -> ('day', (j,m,a))                      (toute la journée)
+    '08/05 10/05'                   -> ('days', d1, d2)                       (jours entiers)
+    '10/05 18:30'                   -> ('archive', (j,m,a), 'HH:MM')         (relecture archivée)
+    '08/05 09:00 18:30'             -> ('window', 09:00, 18:30, d, d)        (une date, 2 heures)
+    '08/05 09:00 10/05/2026 18:30'  -> ('window', 09:00, 18:30, d1, d2)      (datetime complet)
+    """
+    arg = (arg or "").strip()
+    if not arg:
+        return ("window", None, None, None, None)
+    toks = arg.split()
+    is_t = [bool(re.fullmatch(TOKEN_TIME, t)) for t in toks]
+    is_d = [bool(re.fullmatch(TOKEN_DATE, t)) for t in toks]
+    if len(toks) == 2 and all(is_t):
+        return ("window", toks[0], toks[1], None, None)
+    if len(toks) == 1 and is_d[0]:
+        return ("day", parse_date(toks[0]))
+    if len(toks) == 2 and all(is_d):
+        return ("days", parse_date(toks[0]), parse_date(toks[1]))
+    if len(toks) == 2 and is_d[0] and is_t[1]:
+        return ("archive", parse_date(toks[0]), toks[1])
+    if len(toks) == 3 and is_d[0] and is_t[1] and is_t[2]:
+        d = parse_date(toks[0])
+        return ("window", toks[1], toks[2], d, d)
+    if len(toks) == 4 and is_d[0] and is_t[1] and is_d[2] and is_t[3]:
+        return ("window", toks[1], toks[3], parse_date(toks[0]), parse_date(toks[2]))
+    return None
+
+
+def _day_tuple(d: date):
+    return (d.day, d.month, d.year)
+
+
+def expand_day_args(parsed, cfg: Config, now: datetime):
+    """'day' / 'days' -> fenêtre ('window', 00:00, 00:00, d1, d2) sur des jours
+    entiers : [d 00:00, d+1 00:00[ — jamais de date future (resolve_day)."""
+    tz = ZoneInfo(cfg.timezone)
+    today = now.astimezone(tz).date()
+    if parsed[0] == "day":
+        d1 = resolve_day(parsed[1], today)
+        d2 = d1 + timedelta(days=1)
+        return ("window", "00:00", "00:00", _day_tuple(d1), _day_tuple(d2))
+    if parsed[0] == "days":
+        d1 = resolve_day(parsed[1], today)
+        d2 = resolve_day(parsed[2], today) + timedelta(days=1)
+        return ("window", "00:00", "00:00", _day_tuple(d1), _day_tuple(d2))
+    return parsed
+
+
+def archive_buttons(day: date = None, limit: int = 25):
+    """Boutons inline des récaps archivés : les `limit` plus récents (day=None)
+    ou ceux d'un jour précis. Callback data : b"arch:<AAAA-MM-JJ>_<HHMM>"."""
+    if day is not None:
+        files = sorted(ARCHIVE_DIR.glob(f"recap_{day:%Y-%m-%d}_*.md"), reverse=True)[:50]
+    else:
+        files = sorted(ARCHIVE_DIR.glob("recap_*.md"), reverse=True)[:limit]
+    buttons = []
+    for f in files:
+        dpart, tpart = f.stem[len("recap_"):].split("_")  # "2026-05-10", "1830"
+        label = f"{dpart[8:10]}/{dpart[5:7]} {tpart[:2]}:{tpart[2:]}"
+        buttons.append([Button.inline(label, data=f"arch:{dpart}_{tpart}".encode("utf-8"))])
+    return buttons
+
+
+async def send_archive_picker(bot, event, day: date = None):
+    """Affiche le sélecteur interactif de récaps archivés (boutons inline)."""
+    buttons = archive_buttons(day)
+    if not buttons:
+        txt = "Aucun récap archivé." if day is None else f"Aucun récap archivé le {day:%d/%m/%Y}."
+        await event.reply(txt)
+        return
+    txt = "📅 Choisis un récap :" if day is None else f"📅 Récaps du {day:%d/%m/%Y} — choisis :"
+    await event.reply(txt, buttons=buttons)
+
+
+async def handle_archive_callback(bot, user_client, cfg: Config, event):
+    """Clic sur un bouton d'archive : envoie le récap choisi, supprime le sélecteur."""
+    oid = get_owner_id(cfg)
+    if oid is None or event.sender_id != oid:
+        await event.answer("⛔ Bot verrouillé : configure MY_USER_ID ou fais /start.", alert=True)
+        return
+    data = event.data.decode("utf-8")           # "arch:2026-05-10_1830"
+    inner = data[len("arch:"):]                   # "2026-05-10_1830"
+    f = ARCHIVE_DIR / f"recap_{inner}.md"
+    if not f.exists():
+        await event.answer("Ce récap n'existe plus.", alert=True)
+        return
+    await event.answer()                          # stoppe le spinner du bouton
+    try:
+        await event.delete()                      # supprime le clavier
+    except Exception:
+        pass
+    dpart, tpart = inner.split("_")
+    label = f"{dpart[8:10]}/{dpart[5:7]}/{dpart[:4]} {tpart[:2]}:{tpart[2:]}"
+    await deliver(user_client, bot, cfg, f.read_text(encoding="utf-8"),
+                  title=f"📋 Récap archivé ({label})")
+
+
+async def compute_stats(client: TelegramClient, cfg: Config, since: datetime, until: datetime):
+    """Compte les messages (non-service, avec texte ou média) par chat sur
+    [since, until[ — en parallèle (RECAP_PARALLEL).
+    Retourne [(nom, n, caractères, tronqué), ...]."""
+    entities = await resolve_chats(client, cfg)
+    sem = asyncio.Semaphore(cfg.parallel)
+
+    async def one(entity):
+        name = (getattr(entity, "title", None)
+                or getattr(entity, "username", None) or str(entity))
+        async with sem:
+            try:
+                n = 0
+                chars = 0
+                trunc = False
+                last_date = None
+                async for msg in client.iter_messages(
+                        entity, offset_date=until + timedelta(seconds=1),
+                        limit=cfg.stats_max):
+                    if msg.date < since:
+                        break
+                    if msg.date >= until:
+                        continue
+                    if msg.action or (not msg.text and not msg.media):
+                        continue
+                    n += 1
+                    chars += len(msg.message or "")
+                    last_date = msg.date
+                if n >= cfg.stats_max and last_date is not None and last_date >= since:
+                    trunc = True  # il reste probablement des messages plus anciens
+                return (name, n, chars, trunc)
+            except Exception as e:
+                log.warning("Stats : chat %s illisible : %s", name, e)
+                return None
+
+    return [r for r in await asyncio.gather(*(one(e) for e in entities)) if r is not None]
+
+
+def format_stats(rows, since: datetime, until: datetime, cfg: Config, html: bool = True) -> str:
+    """Tableau de stats en texte aligné ; en HTML : bloc <pre> échappé."""
+    tz = ZoneInfo(cfg.timezone)
+    days = max((until - since).total_seconds() / 86400, 1e-9)
+    out = [f"📊 Stats [{since.astimezone(tz):%d/%m %H:%M} → {until.astimezone(tz):%d/%m %H:%M}]"
+           f"  ({days:.1f} j)"]
+    out.append(f"{'groupe':<26}{'msgs':>9}{'/jour':>8}{'lus*':>8}{'caractères':>12}")
+    total = 0
+    total_chars = 0
+    for name, n, chars, trunc in sorted(rows, key=lambda r: -r[1]):
+        per = n / days
+        lus = min(n, cfg.max_msgs_per_chat)
+        nm = (name[:25] + "…") if len(name) > 26 else name
+        n_str = f"≥{n}" if trunc else str(n)
+        out.append(f"{nm:<26}{n_str:>9}{per:>8.0f}{lus:>8}{chars:>12}")
+        total += n
+        total_chars += chars
+    out.append(f"{'TOTAL':<26}{total:>9}{total / days:>8.0f}{'':>8}{total_chars:>12}")
+    out.append(f"* lus = min(msgs, RECAP_MAX_MSGS={cfg.max_msgs_per_chat}) ; ≥ = tronqué à RECAP_STATS_MAX={cfg.stats_max}")
+    out.append("Estimation tokens ≈ caractères / 4 ; total prompt = somme de tous les groupes.")
+    body = "\n".join(out)
+    return "<pre>" + html_mod.escape(body, quote=False) + "</pre>" if html else body
+
+
+async def send_archived(bot, user_client, cfg: Config, event, day, hm):
+    """/recap 10/05 18:30 -> envoi direct ; /recap 10/05 -> sélecteur interactif du jour."""
+    tz = ZoneInfo(cfg.timezone)
+    today = datetime.now(tz).date()
+    try:
+        target = resolve_day(day, today)
+    except ValueError:
+        await event.reply(f"❌ Date invalide : {day} (attendu JJ/MM ou JJ/MM/AAAA)")
+        return
+    if hm:
+        t = parse_hhmm(hm)
+        f = ARCHIVE_DIR / f"recap_{target:%Y-%m-%d}_{t.hour:02d}{t.minute:02d}.md"
+        if not f.exists():
+            await event.reply(f"❌ Pas de récap archivé le {target:%d/%m/%Y} à {hm}.",
+                              buttons=archive_buttons(target))
+            return
+        await deliver(user_client, bot, cfg, f.read_text(encoding="utf-8"),
+                      title=f"📋 Récap archivé ({target:%d/%m/%Y} {hm})")
+        return
+    await send_archive_picker(bot, event, day=target)
+
+
+def register_bot_handlers(bot, user_client, cfg: Config):
+    """Commandes du bot en chat privé : /start, /help, /recap [HH:MM HH:MM]."""
+
+    def allowed(event) -> bool:
+        return ensure_owner(cfg, event.sender_id, event.raw_text or "") == event.sender_id
+
+    @bot.on(events.NewMessage(pattern=r"^/start\b"))
+    async def _start(event):
+        if not allowed(event):
+            return
+        await event.reply("👋 Bot verrouillé sur ton compte.\n\n"
+                          + HELP_TEXT.format(at=cfg.recap_at))
+
+    @bot.on(events.NewMessage(pattern=r"^/help\b"))
+    async def _help(event):
+        if not allowed(event):
+            return
+        await event.reply(HELP_TEXT.format(at=cfg.recap_at))
+
+    @bot.on(events.NewMessage(pattern=r"^/stats\b\s*(.*)$"))
+    async def _stats(event):
+        if not allowed(event):
+            return
+        now = datetime.now(timezone.utc)
+        arg = (event.pattern_match.group(1) or "").strip()
+        try:
+            if not arg or arg.isdigit():
+                hours = 24 if not arg else int(arg) * 24
+                since, until = now - timedelta(hours=hours), now
+            else:
+                p = parse_recap_arg(arg)
+                if p is None or p[0] == "archive":
+                    raise ValueError("usage")
+                p = expand_day_args(p, cfg, now)
+                since, until = explicit_window(cfg, now, p[1], p[2], p[3], p[4])
+        except ValueError:
+            await event.reply("❌ Usage : /stats [N jours | JJ/MM | JJ/MM JJ/MM | HH:MM HH:MM]"
+                              "  (défaut : 24 dernières heures)")
+            return
+        await event.reply("⏳ Comptage des messages…")
+        rows = await compute_stats(user_client, cfg, since, until)
+        oid = get_owner_id(cfg)
+        if bot is not None and oid:
+            await bot.send_message(oid, format_stats(rows, since, until, cfg, html=True),
+                                   parse_mode="html", link_preview=False)
+        else:
+            await event.reply("```\n" + format_stats(rows, since, until, cfg, html=False) + "\n```")
+
+    @bot.on(events.NewMessage(pattern=r"^/(historique|recaps|archives)\b"))
+    async def _hist(event):
+        if not allowed(event):
+            return
+        await send_archive_picker(bot, event, day=None)
+
+    @bot.on(events.CallbackQuery(pattern=re.compile(rb"^arch:\d{4}-\d{2}-\d{2}_\d{4}$")))
+    async def _arch_cb(event):
+        await handle_archive_callback(bot, user_client, cfg, event)
+
+    @bot.on(events.NewMessage(pattern=r"^/recap\b\s*(.*)$"))
+    async def _recap(event):
+        if not allowed(event):
+            return
+        now = datetime.now(timezone.utc)
+        parsed = parse_recap_arg(event.pattern_match.group(1))
+        if parsed is None:
+            await event.reply("❌ Argument invalide.\n\n" + HELP_TEXT.format(at=cfg.recap_at))
+            return
+        if parsed[0] == "archive":
+            await send_archived(bot, user_client, cfg, event, parsed[1], parsed[2])
+            return
+        parsed = expand_day_args(parsed, cfg, now)
+        _, from_s, to_s, from_day, to_day = parsed
+        reporter = Reporter(send=event.reply)  # progression étape par étape dans le chat privé
+        try:
+            since, until, collected = await prepare_window(
+                user_client, cfg, now, from_s, to_s, from_day, to_day, reporter=reporter)
+        except ValueError as e:
+            await event.reply(f"❌ {e} — exemple : /recap 08:00 18:30")
+            return
+        try:
+            await run_window(user_client, bot, cfg, since, until, collected,
+                             reporter=reporter)
+        except Exception as e:
+            log.exception("Échec du récap")
+            await event.reply(f"❌ Échec du récap : {e}")
+
+
+async def do_login(cfg: Config):
+    """Login interactif Telethon (téléphone + code) pour créer la session."""
+    client = make_user_client(cfg)
+    await client.start()
+    me = await client.get_me()
+    print(f"✅ Session créée pour @{me.username or me.first_name} (id {me.id})")
+    print(f"   Fichier session : {cfg.session_file}")
+    print(f"   → mets MY_USER_ID={me.id} dans .env")
+    await client.disconnect()
+
+
+async def main():
+    parser = argparse.ArgumentParser(description="Récap Telegram via Mistral AI (bot privé)")
+    parser.add_argument("--from", dest="from_s", default=None, metavar="HH:MM",
+                        help="début de la fenêtre (défaut : ancre = ton dernier message avant 8h, fallback hier 18h30)")
+    parser.add_argument("--to", dest="to_s", default=None, metavar="HH:MM",
+                        help="fin de la fenêtre (défaut : maintenant ; si début > fin sans dates : début hier, fin aujourd'hui)")
+    parser.add_argument("--from-date", dest="from_day_s", default=None, metavar="JJ/MM[/AAAA]",
+                        help="date de début avec --from (ex. --from 09:00 --from-date 08/05)")
+    parser.add_argument("--to-date", dest="to_day_s", default=None, metavar="JJ/MM[/AAAA]",
+                        help="date de fin avec --to (ex. --to 18:30 --to-date 10/05)")
+    parser.add_argument("--day", dest="day_s", default=None, metavar="JJ/MM[/AAAA]",
+                        help="toute la journée de cette date : [JJ/MM 00:00 → JJ/MM+1 00:00[")
+    parser.add_argument("--listen", action="store_true",
+                        help="bot actif en chat privé (/recap, /recap 08:00 18:30)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="affiche le récap dans le terminal sans l'envoyer")
+    parser.add_argument("--login", action="store_true",
+                        help="login interactif Telethon (première connexion)")
+    args = parser.parse_args()
+    if (args.from_s is None) != (args.to_s is None):
+        parser.error("--from et --to vont ensemble (ou utilise --day JJ/MM)")
+
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+    cfg = Config()
+
+    if args.login:
+        await do_login(cfg)
+        return
+
+    if not cfg.session_file.exists():
+        if sys.stdin.isatty():
+            log.info("Pas de session Telethon (%s), login interactif…", cfg.session_file)
+            await do_login(cfg)
+        else:
+            log.error("Session Telethon absente (%s). Lance d'abord : python recap.py --login",
+                      cfg.session_file)
+            sys.exit(2)
+
+    user_client = make_user_client(cfg)
+    bot = make_bot_client(cfg)
+
+    if args.listen:
+        if bot is None:
+            log.error("--listen nécessite TG_BOT_TOKEN dans .env (bot créé via @BotFather).")
+            sys.exit(2)
+        register_bot_handlers(bot, user_client, cfg)
+        await user_client.start()
+        await bot.start()
+        log.info("Bot actif en chat privé (Ctrl+C pour arrêter). Récap quotidien à %s.",
+                 cfg.recap_at)
+        await bot.run_until_disconnected()
+        return
+
+    async with user_client:
+        if bot is not None:
+            await bot.start()
+        now = datetime.now(timezone.utc)
+        reporter = Reporter()  # run planifié (one-shot) : progression en log seulement
+        try:
+            from_day = parse_date(args.from_day_s) if args.from_day_s else None
+            to_day = parse_date(args.to_day_s) if args.to_day_s else None
+            if args.day_s:
+                w = expand_day_args(("day", parse_date(args.day_s)), cfg, now)
+                args.from_s, args.to_s, from_day, to_day = w[1], w[2], w[3], w[4]
+        except ValueError as e:
+            log.error("%s — arrêt.", e)
+            sys.exit(2)
+        since, until, collected = await prepare_window(user_client, cfg, now,
+                                                       args.from_s, args.to_s,
+                                                       from_day, to_day,
+                                                       reporter=reporter)
+
+        # Idempotence du run par défaut : si le récap de cette plage a déjà été
+        # envoyé aujourd'hui, on ne le renvoie pas (ex. timer relancé).
+        if args.from_s is None:
+            last = load_state().get("last_run")
+            if last:
+                last_dt = datetime.fromisoformat(last)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                tz = ZoneInfo(cfg.timezone)
+                if (last_dt >= since
+                        and last_dt.astimezone(tz).date() == now.astimezone(tz).date()):
+                    log.info("Récap déjà envoyé pour cette plage (last_run=%s), rien à faire.", last)
+                    return
+        await run_window(user_client, bot, cfg, since, until, collected,
+                         dry_run=args.dry_run, reporter=reporter)
+        if bot is not None:
+            await bot.disconnect()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except SystemExit:
+        raise
+    except Exception:
+        # exit non-zéro : le timer systemd remonte l'échec (réseau down, etc.)
+        log.exception("Échec irrécupérable")
+        sys.exit(1)

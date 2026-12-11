@@ -1,0 +1,2 @@
+telethon>=1.36
+mistralai>=1.5
