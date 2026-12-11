@@ -181,8 +181,14 @@ async def set_bot_commands(bot, cfg=None):
     from telethon.tl import functions as tl_functions, types as tl_types
     cmds = [tl_types.BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
     oid = get_owner_id(cfg) if cfg is not None else None
-    scope = (tl_types.BotCommandScopeChat(chat_id=oid) if oid
-             else tl_types.BotCommandScopeDefault())
+    scope = tl_types.BotCommandScopeDefault()
+    if oid:
+        peer_user = getattr(tl_types, "BotCommandScopePeerUser", None)  # layers récents
+        scope_chat = getattr(tl_types, "BotCommandScopeChat", None)     # layers anciens
+        if peer_user is not None:
+            scope = peer_user(peer=tl_types.PeerUser(oid), user_id=oid)
+        elif scope_chat is not None:
+            scope = scope_chat(chat_id=oid)
     await bot(tl_functions.bots.SetBotCommandsRequest(
         scope=scope, lang_code="", commands=cmds))
     log.info("Commandes du menu '/' enregistrées (scope=%s) : %s",
