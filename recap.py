@@ -556,7 +556,9 @@ async def resolve_chats(client: TelegramClient, cfg: Config, include_ignored: bo
             if not any(chat_matches(spec, e) for spec in cfg.ignore_chats)]
     ignored = len(entities) - len(kept)
     if ignored:
-        log.info("%d groupe(s) ignoré(s) (RECAP_IGNORE_CHATS).", ignored)
+        names = [getattr(e, "title", None) or str(e.id) for e in entities
+                 if any(chat_matches(spec, e) for spec in cfg.ignore_chats)]
+        log.info("%d groupe(s) ignoré(s) (RECAP_IGNORE_CHATS) : %s", ignored, ", ".join(names))
     return kept
 
 
