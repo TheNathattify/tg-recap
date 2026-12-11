@@ -190,9 +190,12 @@ sudo systemctl enable --now tg-recap-listener.service # bot /recap + récap auto
    (`/mnt/<pool>/apps/tg-recap/data:/data`). Variables : `RECAP_AT` (18:30),
    `LISTEN=1` (bot `/recap`), `TZ`.
 5. **Déploie** → vérifie les logs (UI Apps ou Shell : `docker logs <conteneur>`).
-6. **Mise à jour auto** : `git push` sur GitHub → nouvelle image GHCR → dans
-   TrueNAS, bouton **Update** de l'app (ou Shell :
-   `docker pull ghcr.io/<user>/<repo>:latest` puis restart du conteneur).
+6. **Mise à jour AUTO** : garde le tag `:latest` (ne jamais épingler de SHA).
+   L'entrypoint vérifie toutes les `RECAP_UPDATE_CHECK_MIN` minutes (60 par défaut)
+   le digest GHCR de `:latest` ; si un nouveau push GitHub a publié une image, le
+   conteneur s'arrête et `restart: unless-stopped` recrée le pod avec la nouvelle
+   image. Log typique : `Nouvelle image détectée (sha256:...) -> arrêt, recréation…`.
+   (Sans bouton Update : éditer l'app et re-sauvegarder, ou `k3s ctr images pull`.)
 
 ## Test en réel (étape par étape)
 

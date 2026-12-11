@@ -119,7 +119,8 @@ class FakeUserClient:
                 return FakeEnt(c)
         raise ValueError(f"unknown chat {x}")
 
-    async def iter_messages(self, entity, offset_date=None, limit=1500, from_user=None):
+    async def iter_messages(self, entity, offset_date=None, limit=1500, from_user=None,
+                            reply_to=None):
         chat = entity.chat if isinstance(entity, FakeEnt) else (await self.get_entity(entity)).chat
         msgs = [m for m in chat["messages"]
                 if (offset_date is None or parse_dt(m["date"]) <= offset_date)

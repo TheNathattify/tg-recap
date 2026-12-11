@@ -225,6 +225,7 @@ def ensure_owner(cfg: Config, sender_id: int, raw_text: str):
 SYSTEM_PROMPT = """Tu es l'assistant de récapitulation Telegram de {owner}.
 On te fournit, pour chaque groupe, les messages de la période au format :
 [id] heure - Pseudo: texte <lien>
+"Pseudo (moi)" = message écrit par {owner} lui-même (à ne pas résumer, voir règles).
 Chaque groupe est annoté d'un mode : [complet] ou [sélectif].
 
 Rédige un récap en Markdown, en français, structuré ainsi :
@@ -240,6 +241,11 @@ Rédige un récap en Markdown, en français, structuré ainsi :
   → Rien d'urgent.
 
 Règles strictes :
+- Les messages annotés "(moi)" sont ceux de {owner} : NE les résume PAS, il les
+  connaît déjà. Le récap porte sur ce que les AUTRES ont dit : sujets lancés,
+  infos partagées, décisions, questions ouvertes, points qui ont fait réagir.
+  Exception : retiens un fil lancé par {owner} si les autres y ont réagi de
+  façon importante, ou si quelqu'un lui a répondu / cité / interpelé.
 - Mode [complet] (ex. le groupe de l'asso de {owner}) : résume TOUTES les
   conversations, même courtes — {owner} y est impliqué à 100%.
 - Mode [sélectif] : ne retiens que ce qui mérite une lecture/réponse ou un
@@ -465,8 +471,9 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
             text = text[:400] + "…"
         link = message_link(entity, msg.id)
         suffix = f" <{link}>" if link else ""
+        marker = " (moi)" if msg.out else ""
         total_chars += len(text)
-        entries.append((msg.date, f"[{msg.id}] {hour} - {pseudo}: {text}{suffix}",
+        entries.append((msg.date, f"[{msg.id}] {hour} - {pseudo}{marker}: {text}{suffix}",
                         bool(msg.out)))
         if msg.out:
             own_dates.append(msg.date)
