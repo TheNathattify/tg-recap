@@ -1234,8 +1234,7 @@ def register_bot_handlers(bot, user_client, cfg: Config):
     async def _start(event):
         if not allowed(event):
             return
-        await event.reply("👋 Bot verrouillé sur ton compte.\n\n"
-                          + HELP_TEXT.format(at=cfg.recap_at))
+        await event.reply("Démarré ✅ 🤖  (/help pour la liste des commandes)")
 
     @bot.on(events.NewMessage(pattern=r"^/help\b"))
     async def _help(event):
