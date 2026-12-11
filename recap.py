@@ -74,7 +74,9 @@ def load_env(path: Path = ENV_FILE) -> None:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, _, value = line.partition("=")
-            os.environ.setdefault(key.strip(), value.strip())
+            # commentaires inline : tout ce qui suit " #" est ignoré
+            value = value.split(" #", 1)[0].strip().strip('"').strip("'")
+            os.environ.setdefault(key.strip(), value)
 
 
 def _csv(name: str):
