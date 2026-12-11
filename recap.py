@@ -146,12 +146,17 @@ def make_user_client(cfg: Config) -> TelegramClient:
 
 
 def make_bot_client(cfg: Config):
-    """Client du bot de livraison (chat privé uniquement), ou None sans token."""
+    """Client du bot de livraison (chat privé uniquement), ou None sans token.
+    Le token du bot se passe à start(bot_token=...), PAS au constructeur
+    (sinon Telethon tente un login utilisateur avec le token comme api_hash)."""
     if not cfg.bot_token:
         return None
-    # Telethon accepte un token de bot à la place de api_hash.
-    return TelegramClient(cfg.bot_session, cfg.tg_api_id, cfg.bot_token,
+    return TelegramClient(cfg.bot_session, cfg.tg_api_id, cfg.tg_api_hash,
                            flood_sleep_threshold=60)
+
+
+async def start_bot(bot, cfg: Config):
+    await bot.start(bot_token=cfg.bot_token)
 
 
 # --------------------------------------------------------------------------
@@ -217,7 +222,10 @@ Règles strictes :
 - Mode [sélectif] : ne retiens que ce qui mérite une lecture/réponse ou un
   sujet vraiment intéressant ; ignore le bavardage sans substance.
 - Un lien [msg](...) doit TOUJOURS utiliser un id présent dans les messages
-  fournis. N'invente jamais d'id, de lien, de pseudo ou de fait.
+  fournis. Format EXACT attendu : [msg](https://t.me/c/<id_sans_-100>/<message_id>)
+  Exemple concret : [msg](https://t.me/c/1001234567890/24262)
+  INTERDIT : [texte]([24262]) ou toute URL qui n'est pas un https://t.me/c/...
+  N'invente jamais d'id, de lien, de pseudo ou de fait.
 - Mets en tête du récap les groupes contenant "À lire / répondre".
 - Signale explicitement si {owner} est cité, interpelé (pseudo, diminutif
   évident, réponse à son message) ou si une question lui est directement posée.
@@ -514,7 +522,10 @@ async def summarize(client: TelegramClient, cfg: Config, collected, since: datet
     model, est_tokens = pick_model(cfg, len(contexte))
     log.info("Modèle retenu : %s (~%d tokens estimés pour l'extract).", model, est_tokens)
 
-    from mistralai import Mistral
+    try:
+        from mistralai.client import Mistral  # mistralai >= 2.x (v3)
+    except ImportError:
+        from mistralai import Mistral  # mistralai 1.x
     mistral = Mistral(api_key=cfg.mistral_api_key)
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT.format(owner=owner)},
@@ -532,7 +543,8 @@ async def summarize(client: TelegramClient, cfg: Config, collected, since: datet
                 mistral.chat.complete,
                 model=model, messages=messages, temperature=0.3,
             )
-            return resp.choices[0].message.content or "", model, est_tokens
+            content = getattr(resp.choices[0].message, "content", "") or ""
+            return content, model, est_tokens
         except Exception as e:
             last_err = e
             log.warning("API Mistral en échec (tentative %d/%d) : %s",
@@ -602,6 +614,20 @@ def split_message(text: str, limit: int = SPLIT_LIMIT):
     if current:
         parts.append(current)
     return parts
+
+
+async def ensure_bot_reachable(bot, cfg: Config):
+    """Vérifie que le bot connaît ton compte (sinon: envoyer /start au bot)."""
+    oid = get_owner_id(cfg)
+    if bot is None or oid is None:
+        return
+    try:
+        await bot.get_entity(oid)
+    except ValueError:
+        raise RuntimeError(
+            "Le bot ne peut pas encore t'écrire : ouvre le chat privé du bot "
+            "dans Telegram et clique sur /start (ou envoie /start), puis réessaie."
+        )
 
 
 async def send_text(user_client, bot, cfg: Config, text: str, html: bool = True):
@@ -1032,6 +1058,7 @@ def register_bot_handlers(bot, user_client, cfg: Config):
             await event.reply(f"❌ {e} — exemple : /recap 08:00 18:30")
             return
         try:
+            await ensure_bot_reachable(bot, cfg)
             await run_window(user_client, bot, cfg, since, until, collected,
                              reporter=reporter)
         except Exception as e:
@@ -1099,7 +1126,7 @@ async def main():
             sys.exit(2)
         register_bot_handlers(bot, user_client, cfg)
         await user_client.start()
-        await bot.start()
+        await start_bot(bot, cfg)
         log.info("Bot actif en chat privé (Ctrl+C pour arrêter). Récap quotidien à %s.",
                  cfg.recap_at)
         await bot.run_until_disconnected()
@@ -1107,7 +1134,8 @@ async def main():
 
     async with user_client:
         if bot is not None:
-            await bot.start()
+            await start_bot(bot, cfg)
+            await ensure_bot_reachable(bot, cfg)
         now = datetime.now(timezone.utc)
         reporter = Reporter()  # run planifié (one-shot) : progression en log seulement
         try:
