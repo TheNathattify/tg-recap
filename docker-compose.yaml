@@ -10,7 +10,7 @@ name: tg-recap
 
 services:
   tg-recap:
-    image: ghcr.io/<ton-username>/<nom-du-repo>:latest
+    image: ghcr.io/thenathattify/tg-recap:latest
     restart: unless-stopped
     environment:
       RECAP_DATA_DIR: /data
