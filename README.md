@@ -167,6 +167,9 @@ sudo systemctl enable --now tg-recap-listener.service # bot /recap en permanence
 - Un échec sort en code non-zéro : `systemctl status tg-recap.service` / `journalctl -u tg-recap.service`.
 - Après modification de `.env` : rien à faire pour le timer (`.env` relu à chaque run) ;
   `sudo systemctl restart tg-recap-listener.service` pour le bot.
+- ⚠️ **Ne jamais lancer le timer ET le listener en même temps** : même fichier
+  `recap_session.session` (SQLite verrouillé). Le listener (`--listen`) fait **aussi**
+  le récap quotidien à `RECAP_AT` en interne — choisis l'un ou l'autre.
 
 ### TrueNAS SCALE (image GHCR depuis GitHub, mises à jour auto)
 

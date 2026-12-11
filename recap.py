@@ -1066,6 +1066,52 @@ def register_bot_handlers(bot, user_client, cfg: Config):
             await event.reply(f"❌ Échec du récap : {e}")
 
 
+def next_recap_at(cfg: Config, now: datetime) -> datetime:
+    """Prochaine occurrence de RECAP_AT (heure locale)."""
+    tz = ZoneInfo(cfg.timezone)
+    rt = parse_hhmm(cfg.recap_at)
+    local = now.astimezone(tz)
+    target = local.replace(hour=rt.hour, minute=rt.minute, second=0, microsecond=0)
+    if target <= local:
+        target += timedelta(days=1)
+    return target
+
+
+def already_sent_today(cfg: Config, since: datetime, now: datetime) -> bool:
+    """Idempotence : le récap de cette plage a-t-il déjà été envoyé aujourd'hui ?"""
+    last = load_state().get("last_run")
+    if not last:
+        return False
+    last_dt = datetime.fromisoformat(last)
+    if last_dt.tzinfo is None:
+        last_dt = last_dt.replace(tzinfo=timezone.utc)
+    tz = ZoneInfo(cfg.timezone)
+    return (last_dt >= since
+            and last_dt.astimezone(tz).date() == now.astimezone(tz).date())
+
+
+async def daily_loop(user_client, bot, cfg: Config):
+    """Récap quotidien à RECAP_AT, DANS le process --listen (même session
+    Telethon : ne jamais faire tourner un one-shot en parallèle du listener,
+    le fichier .session SQLite est verrouillé)."""
+    while True:
+        target = next_recap_at(cfg, datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        wait = (target.astimezone(timezone.utc) - now).total_seconds()
+        log.info("Prochain récap quotidien : %s (dans %.0f min).",
+                 target.strftime("%d/%m %H:%M"), wait / 60)
+        await asyncio.sleep(max(wait, 1))
+        try:
+            now = datetime.now(timezone.utc)
+            since, until, collected = await prepare_window(user_client, cfg, now)
+            if already_sent_today(cfg, since, now):
+                log.info("Récap déjà envoyé pour cette plage, on saute.")
+                continue
+            await run_window(user_client, bot, cfg, since, until, collected)
+        except Exception:
+            log.exception("Échec du récap quotidien (nouvel essai demain).")
+
+
 async def do_login(cfg: Config):
     """Login interactif Telethon (téléphone + code) pour créer la session."""
     client = make_user_client(cfg)
@@ -1127,8 +1173,9 @@ async def main():
         register_bot_handlers(bot, user_client, cfg)
         await user_client.start()
         await start_bot(bot, cfg)
-        log.info("Bot actif en chat privé (Ctrl+C pour arrêter). Récap quotidien à %s.",
-                 cfg.recap_at)
+        log.info("Bot actif en chat privé (Ctrl+C pour arrêter). Récap quotidien à %s "
+                 "(géré dans ce process).", cfg.recap_at)
+        asyncio.create_task(daily_loop(user_client, bot, cfg))
         await bot.run_until_disconnected()
         return
 
@@ -1154,17 +1201,10 @@ async def main():
 
         # Idempotence du run par défaut : si le récap de cette plage a déjà été
         # envoyé aujourd'hui, on ne le renvoie pas (ex. timer relancé).
-        if args.from_s is None:
-            last = load_state().get("last_run")
-            if last:
-                last_dt = datetime.fromisoformat(last)
-                if last_dt.tzinfo is None:
-                    last_dt = last_dt.replace(tzinfo=timezone.utc)
-                tz = ZoneInfo(cfg.timezone)
-                if (last_dt >= since
-                        and last_dt.astimezone(tz).date() == now.astimezone(tz).date()):
-                    log.info("Récap déjà envoyé pour cette plage (last_run=%s), rien à faire.", last)
-                    return
+        if args.from_s is None and already_sent_today(cfg, since, now):
+            log.info("Récap déjà envoyé pour cette plage (last_run=%s), rien à faire.",
+                     load_state().get("last_run"))
+            return
         await run_window(user_client, bot, cfg, since, until, collected,
                          dry_run=args.dry_run, reporter=reporter)
         if bot is not None:

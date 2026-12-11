@@ -16,7 +16,7 @@ services:
       RECAP_DATA_DIR: /data
       TZ: Europe/Paris        # heure du récap (RECAP_AT) et des logs
       RECAP_AT: "18:30"       # récap quotidien à 18h30
-      LISTEN: "1"             # "1" = bot /recap actif aussi, "0" = quotidien seul
+      LISTEN: "1"             # "1" = un seul process : bot /recap + récap auto ; "0" = one-shots seuls
     volumes:
       # données persistantes : .env, recap_session.session, recap_bot.session,
       # state.json, recaps/

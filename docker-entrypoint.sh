@@ -1,13 +1,15 @@
 #!/bin/sh
 # Entrypoint du conteneur tg-recap (TrueNAS SCALE / docker compose).
-# - LISTEN=1  : lance aussi le bot /recap en chat privé
-# - RECAP_AT  : heure du récap quotidien (défaut 18:30, TZ du conteneur)
+# - LISTEN=1 (défaut) : un seul process `recap.py --listen` qui fait le bot
+#   /recap EN PRATIQUE + le récap quotidien à RECAP_AT (même session Telethon :
+#   ne jamais lancer un one-shot en parallèle, le .session est verrouillé).
+# - LISTEN=0 : boucle de one-shots quotidiens à RECAP_AT.
+# - RECAP_AT : heure du récap quotidien (défaut 18:30, TZ du conteneur)
 set -e
 cd /app
 
-if [ "${LISTEN:-0}" = "1" ]; then
-    echo "Bot actif en chat privé (/recap, /recap 08:00 18:30)."
-    python recap.py --listen &
+if [ "${LISTEN:-1}" = "1" ]; then
+    exec python recap.py --listen
 fi
 
 RECAP_AT="${RECAP_AT:-18:30}"
