@@ -172,13 +172,22 @@ BOT_COMMANDS = [
 ]
 
 
-async def set_bot_commands(bot):
-    """Enregistre les commandes + descriptions du menu '/' (Bot API setMyCommands)."""
+async def set_bot_commands(bot, cfg=None):
+    """Enregistre les commandes + descriptions du menu '/' (Bot API setMyCommands).
+
+    Scope = chat privé du propriétaire (MY_USER_ID) quand connu : le menu '/'
+    n'apparaît QUE dans le DM avec le bot, et on ne touche pas au scope
+    'default' (ni aux autres scopes configurés dans BotFather)."""
     from telethon.tl import functions as tl_functions, types as tl_types
     cmds = [tl_types.BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
+    oid = get_owner_id(cfg) if cfg is not None else None
+    scope = (tl_types.BotCommandScopeChat(chat_id=oid) if oid
+             else tl_types.BotCommandScopeDefault())
     await bot(tl_functions.bots.SetBotCommandsRequest(
-        scope=tl_types.BotCommandScopeDefault(), lang_code="", commands=cmds))
-    log.info("Commandes du menu '/' enregistrées : %s", ", ".join(c for c, _ in BOT_COMMANDS))
+        scope=scope, lang_code="", commands=cmds))
+    log.info("Commandes du menu '/' enregistrées (scope=%s) : %s",
+             f"chat privé {oid}" if oid else "default",
+             ", ".join(c for c, _ in BOT_COMMANDS))
 
 
 # --------------------------------------------------------------------------
@@ -1455,7 +1464,7 @@ async def main():
         await user_client.start()
         await start_bot(bot, cfg)
         try:
-            await set_bot_commands(bot)
+            await set_bot_commands(bot, cfg)
         except Exception as e:
             log.warning("setMyCommands a échoué (menu '/' non mis à jour) : %s", e)
         log.info("Bot actif en chat privé (Ctrl+C pour arrêter). Récap quotidien à %s "
