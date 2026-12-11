@@ -1107,10 +1107,14 @@ async def prepare_window(user_client, cfg: Config, now: datetime, from_s=None, t
 READING_WPM = 200
 
 
+REPLY_ANNOT_RE = re.compile(r" ↩\[\d+\][^:]*: «[^»]*»")  # annotation réponse (pas du contenu lu)
+
+
 def extract_stats(collected):
-    """Stats de l'extract : (nb messages, nb mots, minutes de lecture ~)."""
+    """Stats de l'extract : (nb messages, nb mots, minutes de lecture ~).
+    L'annotation de réponse ↩[id] … « extrait » est exclue du comptage."""
     msgs = sum(len(entries) for (_, _, entries, _) in collected)
-    words = sum(len(line.split())
+    words = sum(len(REPLY_ANNOT_RE.sub("", line).split())
                 for (_, _, entries, _) in collected for (_, line, _) in entries)
     return msgs, words, words / READING_WPM
 
