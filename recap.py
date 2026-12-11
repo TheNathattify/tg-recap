@@ -375,14 +375,22 @@ def apply_anchor(collected, cfg: Config, now: datetime):
 # Collecte
 # --------------------------------------------------------------------------
 
-def message_link(chat_id, msg_id) -> str:
-    """Lien direct vers un message (supergroupes/canaux uniquement)."""
-    if chat_id is None:
+def message_link(entity, msg_id) -> str:
+    """Lien direct vers un message : supergroupes/canaux (Channel) uniquement.
+
+    Telethon donne l'id NU (positif) des Channel ; on tolère aussi l'ancienne
+    forme -100... Les groupes basiques (Chat) n'ont pas de lien par message.
+    """
+    if entity is None:
         return ""
-    cid = str(chat_id)
+    if not (getattr(entity, "megagroup", False) or getattr(entity, "broadcast", False)):
+        return ""  # groupe basique : pas de lien direct
+    cid = str(getattr(entity, "id", ""))
     if cid.startswith("-100"):
-        return f"https://t.me/c/{cid[4:]}/{msg_id}"
-    return ""  # groupes basiques : pas de lien par message
+        cid = cid[4:]
+    elif cid.startswith("-"):
+        return ""
+    return f"https://t.me/c/{cid}/{msg_id}"
 
 
 def _norm(s) -> str:
@@ -441,7 +449,7 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
             text = (text + " [média]").strip()
         if len(text) > 400:
             text = text[:400] + "…"
-        link = message_link(getattr(entity, "id", None), msg.id)
+        link = message_link(entity, msg.id)
         suffix = f" <{link}>" if link else ""
         total_chars += len(text)
         entries.append((msg.date, f"[{msg.id}] {hour} - {pseudo}: {text}{suffix}",
@@ -591,6 +599,7 @@ async def summarize(client: TelegramClient, cfg: Config, collected, since: datet
 
 TITLE_RE = re.compile(r"^#{1,6}\s+(.+)$", re.M)
 BOLD_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__", re.S)
+ITALIC_RE = re.compile(r"(?<![\*_])\*([^*\n]+)\*(?![\*_])|(?<![\*_])_([^_\n]+)_(?![\*_])")
 LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
 
 
@@ -604,9 +613,52 @@ def md_to_html(text: str) -> str:
     t = html_mod.escape(text, quote=False)
     t = TITLE_RE.sub(lambda m: f"<b>{m.group(1)}</b>", t)
     t = BOLD_RE.sub(lambda m: f"<b>{m.group(1) or m.group(2)}</b>", t)
+    t = ITALIC_RE.sub(lambda m: f"<i>{m.group(1) or m.group(2)}</i>", t)
     t = LINK_RE.sub(r'<a href="\2">\1</a>', t)
     t = re.sub(r"(?m)^\s*-\s+", "• ", t)  # puces -> "• " (texte)
     return t
+
+
+# --- réparation des liens du récap (post-IA) ---
+
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]*)\)")
+
+
+def build_link_map(collected) -> dict:
+    """msg_id -> lien t.me/c/... réel, reconstruit depuis les lignes de l'extract."""
+    m = {}
+    for (_n, _mo, entries, _o) in collected:
+        for (_d, line, _o2) in entries:
+            idm = re.match(r"\[(\d+)\]", line.strip())
+            lm = re.search(r"https://t\.me/c/\d+/\d+", line)
+            if idm and lm:
+                m[idm.group(1)] = lm.group(0)
+    return m
+
+
+def fix_links(recap_md: str, collected) -> str:
+    """Répare les liens du récap généré par l'IA : chaque [texte](url) doit
+    pointer vers un (chat, message) réellement présent dans l'extract — sinon on
+    corrige le chat, ou on enlève le lien (texte seul)."""
+    id_to_link = build_link_map(collected)
+    known_full = set(id_to_link.values())
+
+    def repl(m):
+        text, url = m.group(1), m.group(2).strip()
+        lm = re.fullmatch(r"https://t\.me/c/(\d+)/(\d+)", url)
+        if lm:
+            full = f"https://t.me/c/{lm.group(1)}/{lm.group(2)}"
+            if full in known_full:
+                return m.group(0)                      # lien valide
+            if lm.group(2) in id_to_link:               # mauvais chat -> corrigé
+                return f"[{text}]({id_to_link[lm.group(2)]})"
+            return text                                 # message inconnu -> pas de lien
+        bm = re.fullmatch(r"\[?(\d+)\]?", url)          # forme [texte]([24262])
+        if bm and bm.group(1) in id_to_link:
+            return f"[{text}]({id_to_link[bm.group(1)]})"
+        return text
+
+    return MD_LINK_RE.sub(repl, recap_md)
 
 
 def _cut_point(line: str, limit: int) -> int:
@@ -765,6 +817,7 @@ async def run_window(user_client, bot, cfg: Config, since: datetime, until: date
     log.info("%d groupe(s) à résumer (%s).", len(collected), label)
     await reporter.step(3, 4, "récap par l'IA (Mistral : choix du modèle selon la taille de l'extract)…")
     recap, model_used, est_tokens = await summarize(user_client, cfg, collected, since, until)
+    recap = fix_links(recap, collected)  # répare les liens t.me/c/ inventés ou faux
 
     # Stats du récap : nb messages, nb mots, temps de lecture normale estimé.
     msgs, words, minutes = extract_stats(collected)
@@ -1230,7 +1283,7 @@ async def main():
 
         # Idempotence du run par défaut : si le récap de cette plage a déjà été
         # envoyé aujourd'hui, on ne le renvoie pas (ex. timer relancé).
-        if args.from_s is None and already_sent_today(cfg, since, now):
+        if args.from_s is None and not args.dry_run and already_sent_today(cfg, since, now):
             log.info("Récap déjà envoyé pour cette plage (last_run=%s), rien à faire.",
                      load_state().get("last_run"))
             return

@@ -232,11 +232,15 @@ tests/              # fixture réaliste + test live hors ligne (51 checks)
   `recaps/recap_<AAAA-MM-JJ>_<HHMM>.md` — format le plus adapté au stockage (compact,
   relisible, convertible). Retrouver un ancien récap : `/recap 10/05 18:30` dans le bot.
 - **Envoi Telegram** : le script convertit le Markdown en **HTML Telegram**
-  (`parse_mode="html"`, échappement HTML d'abord) : titres de groupes en gras, liens
-  `[msg](...)` → liens cliquables natifs, messages découpés sous 4096 caractères sans
-  couper un lien. Dans l'historique de la conversation avec le bot, aucun Markdown brut
-  n'apparaît : que du texte riche. Telegram n'a pas de vrais titres HTML : le nom du
-  groupe est en gras.
+  (`parse_mode="html"`, échappement HTML d'abord) : titres de groupes en gras, `*italique*`
+  en italique, liens `[msg](...)` → liens cliquables natifs, messages découpés sous
+  4096 caractères sans couper un lien. Dans l'historique de la conversation avec le bot,
+  aucun Markdown brut n'apparaît : que du texte riche. Telegram n'a pas de vrais titres
+  HTML : le nom du groupe est en gras.
+- **Liens garantis valides** : après le récap IA, le script répare chaque lien
+  (`fix_links`) pour qu'il pointe vers un (chat, message) réellement présent dans
+  l'extract — mauvais chat corrigé, id inconnu → texte sans lien. Les liens sont
+  construits depuis l'ID nu du canal (`t.me/c/<id>/<msg_id>`), jamais inventés.
 
 ## Comportement et garanties
 
