@@ -120,8 +120,11 @@ class Config:
         self.ctx_default = int(os.environ.get("MISTRAL_CTX_DEFAULT", "256000"))
         self.ctx_big = int(os.environ.get("MISTRAL_CTX_BIG", "1000000"))
         self.mistral_reserve = int(os.environ.get("MISTRAL_RESERVE_TOKENS", "8000"))  # system + sortie
-        self.max_msgs_per_chat = int(os.environ.get("RECAP_MAX_MSGS", "1500"))
-        self.max_chars_per_chat = int(os.environ.get("RECAP_MAX_CHARS", "120000"))
+        # Plafonds de sécurité TRÈS hauts (aucune perte par défaut) : si un chat
+        # dépasse vraiment ça, un warning est logué. La vraie limite est le
+        # contexte du modèle -> géré par résumé en plusieurs passes (map-reduce).
+        self.max_msgs_per_chat = int(os.environ.get("RECAP_MAX_MSGS", "100000"))
+        self.max_chars_per_chat = int(os.environ.get("RECAP_MAX_CHARS", "3800000"))
         # /stats : plafond de messages parcourus par chat pour le comptage.
         self.stats_max = int(os.environ.get("RECAP_STATS_MAX", "20000"))
         self.timezone = os.environ.get("RECAP_TZ", "Europe/Paris")
@@ -612,24 +615,102 @@ async def collect(client: TelegramClient, cfg: Config, since: datetime, until: d
 # --------------------------------------------------------------------------
 
 def pick_model(cfg: Config, contexte_chars: int):
-    """Choisit le modèle selon la taille de l'extract : modèle par défaut s'il
-    rentre dans son contexte, sinon modèle 'big', sinon erreur (découper)."""
+    """Choisit le modèle et le mode selon la taille de l'extract.
+
+    Retourne (modèle, tokens_estimés, chunked) :
+    - rentre dans le modèle par défaut -> (model, est, False)
+    - dépasse mais rentre dans le modèle big -> (model_big, est, False)
+    - dépasse même le big -> (model_big, est, True) : résumé en plusieurs
+      passes (map-reduce), AUCUNE troncature de l'extrait.
+    """
     est = contexte_chars // 4 + cfg.mistral_reserve  # ~4 caractères/token
     if est <= cfg.ctx_default:
-        return cfg.model, est
+        return cfg.model, est, False
     if est <= cfg.ctx_big:
         log.warning("Extract ~%d tokens > contexte de %s (%d) -> modèle big %s.",
                     est, cfg.model, cfg.ctx_default, cfg.model_big)
-        return cfg.model_big, est
+        return cfg.model_big, est, False
+    log.warning("Extract ~%d tokens > contexte de %s (%d) -> %s en plusieurs passes (map-reduce).",
+                est, cfg.model_big, cfg.ctx_big, cfg.model_big)
+    return cfg.model_big, est, True
+
+
+def chunk_blocks(blocks, chunk_chars: int):
+    """Découpe les blocs (un par groupe) en morceaux <= chunk_chars, sans
+    perdre une seule ligne : un bloc trop gros est découpé par lignes, avec
+    son en-tête répété et marqué '(suite)'."""
+    chunks, cur, cur_len = [], [], 0
+    for block in blocks:
+        if len(block) <= chunk_chars:
+            if cur_len + len(block) + 2 > chunk_chars and cur:
+                chunks.append("\n\n".join(cur))
+                cur, cur_len = [], 0
+            cur.append(block)
+            cur_len += len(block) + 2
+        else:
+            if cur:
+                chunks.append("\n\n".join(cur))
+                cur, cur_len = [], 0
+            header, _, body = block.partition("\n")
+            lines = body.splitlines()
+            piece = header + "\n"
+            for ln in lines:
+                if len(piece) + len(ln) + 1 > chunk_chars:
+                    chunks.append(piece)
+                    piece = header + " (suite)\n"
+                piece += ln + "\n"
+            if piece.strip():
+                chunks.append(piece)
+    if cur:
+        chunks.append("\n\n".join(cur))
+    return chunks
+
+
+MERGE_PROMPT = """Voici {n} résumés PARTIELS d'un même extrait Telegram, couvrant des morceaux
+successifs (chronologiques) de la période du {from_h} au {to_h}.
+{owner} est le propriétaire du compte.
+
+Fusionne-les en UN seul récap final :
+- UNE section ## par groupe (fusionne les morceaux d'un même groupe),
+- ordre chronologique conservé (HH:MM — sujet),
+- ne perds AUCUN sujet des partiels ; dédoublonne les redites,
+- chaque section se termine par "→ À lire / répondre : ..." ou "→ Rien d'urgent."
+
+{partiels}"""
+
+
+async def call_mistral(cfg: Config, model: str, messages) -> str:
+    """Appel Mistral avec retry + backoff. Retourne le contenu texte."""
+    try:
+        from mistralai.client import Mistral  # mistralai >= 2.x (v3)
+    except ImportError:
+        from mistralai import Mistral  # mistralai 1.x
+    mistral = Mistral(api_key=cfg.mistral_api_key)
+    last_err = None
+    for attempt in range(1, MISTRAL_ATTEMPTS + 1):
+        try:
+            resp = await asyncio.to_thread(
+                mistral.chat.complete,
+                model=model, messages=messages, temperature=0.3,
+            )
+            return getattr(resp.choices[0].message, "content", "") or ""
+        except Exception as e:
+            last_err = e
+            log.warning("API Mistral en échec (tentative %d/%d) : %s",
+                        attempt, MISTRAL_ATTEMPTS, e)
+            if attempt < MISTRAL_ATTEMPTS:
+                await asyncio.sleep(2 ** attempt)  # backoff : 2s, 4s
     raise RuntimeError(
-        f"Extract trop gros (~{est} tokens) même pour {cfg.model_big} "
-        f"({cfg.ctx_big} tokens) : réduis la fenêtre (ex. /recap par jour) "
-        f"ou monte RECAP_MAX_CHARS/RECAP_MAX_MSGS."
+        f"API Mistral indisponible après {MISTRAL_ATTEMPTS} tentatives : {last_err}"
     )
 
 
 async def summarize(client: TelegramClient, cfg: Config, collected, since: datetime, until: datetime):
-    """Retourne (recap_markdown, modèle_utilisé, tokens_estimés)."""
+    """Retourne (recap_markdown, modèle_utilisé, tokens_estimés).
+
+    Si l'extrait dépasse le contexte du plus gros modèle, il est résumé en
+    plusieurs passes (un appel par morceau, puis fusion) : aucun message n'est
+    tronqué."""
     me = await client.get_me()
     owner = me.username or (me.first_name or "moi")
     tz = ZoneInfo(cfg.timezone)
@@ -641,42 +722,43 @@ async def summarize(client: TelegramClient, cfg: Config, collected, since: datet
         blocks.append(f"### Groupe : {name} [{mode}]\n" + "\n".join(lines))
     contexte = "\n\n".join(blocks)
 
-    model, est_tokens = pick_model(cfg, len(contexte))
-    log.info("Modèle retenu : %s (~%d tokens estimés pour l'extract).", model, est_tokens)
+    model, est_tokens, chunked = pick_model(cfg, len(contexte))
+    log.info("Modèle retenu : %s (~%d tokens estimés, mode %s).",
+             model, est_tokens, "multi-passes" if chunked else "direct")
 
-    try:
-        from mistralai.client import Mistral  # mistralai >= 2.x (v3)
-    except ImportError:
-        from mistralai import Mistral  # mistralai 1.x
-    mistral = Mistral(api_key=cfg.mistral_api_key)
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT.format(owner=owner)},
-        {"role": "user",
-         "content": USER_PROMPT.format(
-             from_h=since.astimezone(tz).strftime("%d/%m %H:%M"),
-             to_h=until.astimezone(tz).strftime("%d/%m %H:%M"),
-             now_h=until.astimezone(tz).strftime("%d/%m %H:%M"),
-             hours=f"{hours:g}", owner=owner, contexte=contexte)},
-    ]
+    def user_msg(contexte_txt):
+        return USER_PROMPT.format(
+            from_h=since.astimezone(tz).strftime("%d/%m %H:%M"),
+            to_h=until.astimezone(tz).strftime("%d/%m %H:%M"),
+            now_h=until.astimezone(tz).strftime("%d/%m %H:%M"),
+            hours=f"{hours:g}", owner=owner, contexte=contexte_txt)
 
-    last_err = None
-    for attempt in range(1, MISTRAL_ATTEMPTS + 1):
-        try:
-            resp = await asyncio.to_thread(
-                mistral.chat.complete,
-                model=model, messages=messages, temperature=0.3,
-            )
-            content = getattr(resp.choices[0].message, "content", "") or ""
-            return content, model, est_tokens
-        except Exception as e:
-            last_err = e
-            log.warning("API Mistral en échec (tentative %d/%d) : %s",
-                        attempt, MISTRAL_ATTEMPTS, e)
-            if attempt < MISTRAL_ATTEMPTS:
-                await asyncio.sleep(2 ** attempt)  # backoff : 2s, 4s
-    raise RuntimeError(
-        f"API Mistral indisponible après {MISTRAL_ATTEMPTS} tentatives : {last_err}"
-    )
+    system_msg = {"role": "system", "content": SYSTEM_PROMPT.format(owner=owner)}
+
+    if not chunked:
+        content = await call_mistral(cfg, model, [
+            system_msg, {"role": "user", "content": user_msg(contexte)}])
+        return content, model, est_tokens
+
+    # Mode multi-passes : budget par morceau (marge pour system + sortie)
+    chunk_chars = max(50_000, (cfg.ctx_big - cfg.mistral_reserve - 150_000) * 4)
+    chunks = chunk_blocks(blocks, chunk_chars)
+    log.info("Résumé en %d passe(s) (~%d caractères/passe max).", len(chunks), chunk_chars)
+    partiels = []
+    for i, ch in enumerate(chunks, 1):
+        log.info("Passe %d/%d (%d caractères)…", i, len(chunks), len(ch))
+        part = await call_mistral(cfg, model, [
+            system_msg, {"role": "user", "content": user_msg(ch)}])
+        partiels.append(f"--- Morceau {i}/{len(chunks)} ---\n{part}")
+    merge_user = MERGE_PROMPT.format(
+        n=len(chunks),
+        from_h=since.astimezone(tz).strftime("%d/%m %H:%M"),
+        to_h=until.astimezone(tz).strftime("%d/%m %H:%M"),
+        owner=owner,
+        partiels="\n\n".join(partiels))
+    content = await call_mistral(cfg, model, [
+        system_msg, {"role": "user", "content": merge_user}])
+    return content, model, est_tokens
 
 
 # --------------------------------------------------------------------------

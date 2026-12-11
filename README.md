@@ -265,19 +265,21 @@ tests/              # fixture réaliste + test live hors ligne (51 checks)
 
 ## Limites de l'analyse
 
-- **Par chat** : l'extract d'un chat sur la fenêtre demandée est borné à `RECAP_MAX_MSGS`
-  (défaut 1500) messages et `RECAP_MAX_CHARS` (défaut 120 000 caractères).
+- **Par chat** : plafonds de sécurité `RECAP_MAX_MSGS` (défaut 100 000) et
+  `RECAP_MAX_CHARS` (défaut 3 800 000 caractères) — assez hauts pour qu'aucun
+  message ne soit perdu en pratique ; si un chat les dépasse, un warning est logué.
 - **Au total** : le prompt envoyé à Mistral = la **somme de tous les chats**. Contextes
   (déc. 2026) : `mistral-small-latest` ~256k tokens, `mistral-medium-latest` ~256k,
-  `mistral-large-latest` ~1M tokens (~4M caractères). Choisis via `MISTRAL_MODEL`
-  (large coûte ~0.70–2.10 $ / M tokens en entrée, small ~0.15 $). `RECAP_MAX_CHARS`
-  (par chat) doit être monté en conséquence. Au-delà du contexte du modèle : découper.
+  `mistral-large-latest` ~1M tokens (~4M caractères). Au-delà du contexte du modèle : découper.
 - **Estimation** : `/stats 7` (ou `/stats 08/05 10/05`) compte les messages et caractères
   réellement lus sur la période → tokens ≈ caractères / 4.
 - **Choix du modèle (auto)** : à chaque récap, la taille de l'extract est estimée
   (~4 caractères/token) : si elle rentre dans `MISTRAL_CTX_DEFAULT`, on prend
   `MISTRAL_MODEL` (small suffit pour du récap) ; sinon `MISTRAL_MODEL_BIG` si ça rentre
-  dans `MISTRAL_CTX_BIG` (1M tokens) ; sinon erreur explicite (découper la fenêtre).
+  dans `MISTRAL_CTX_BIG` (1M tokens) ; sinon **résumé en plusieurs passes
+  (map-reduce)** : l'extrait est découpé en morceaux qui rentrent dans le
+  contexte, chaque morceau est résumé, puis les partiels sont fusionnés —
+  aucun message n'est tronqué.
 - **Stats de chaque récap** : envoyées à la fin (message séparé) et en footer de
   l'archive `.md` : nb de messages lus, nb de mots, **temps de lecture normale estimé**
   (~200 mots/min), fenêtre, modèle retenu et tokens estimés.
@@ -287,10 +289,10 @@ tests/              # fixture réaliste + test live hors ligne (51 checks)
 
 | Plage demandée | Faisable en une passe ? |
 |---|---|
-| 1 jour | ✅ oui — monte `RECAP_MAX_MSGS`/`RECAP_MAX_CHARS` si un groupe fait > 1500 msgs/jour |
-| 1 semaine | ✅ oui, caps relevés ; coût/latence en hausse ; total < contexte du modèle |
-| 1 mois | ⚠️ non en une passe (dépasse le contexte) — faisable en découpant (résumé par jour, puis méta-résumé des résumés) |
-| 1 an | ❌ idem — même découpe nécessaire, sur plusieurs niveaux |
+| 1 jour | ✅ oui — aucune troncature (caps par défaut très hauts) |
+| 1 semaine | ✅ oui — passe directe si < 1M tokens, sinon multi-passes auto |
+| 1 mois | ✅ oui — multi-passes auto (map-reduce), coût/latence en hausse |
+| 1 an | ⚠️ faisable en multi-passes mais très lourd — préférer des récap par semaine/mois |
 
 ## Coût
 
