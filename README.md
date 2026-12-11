@@ -102,7 +102,8 @@ sujets utiles/intéressants ou nécessitant une réponse sont retenus.
 .venv/bin/python recap.py --listen
 ```
 
-Puis dans le chat privé de ton bot :
+Puis dans le chat privé de ton bot (le menu **/** les liste avec leurs descriptions,
+enregistrées automatiquement au démarrage du listener via `setMyCommands`) :
 
 | Commande | Effet |
 |---|---|

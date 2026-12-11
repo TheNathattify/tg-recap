@@ -159,6 +159,25 @@ async def start_bot(bot, cfg: Config):
     await bot.start(bot_token=cfg.bot_token)
 
 
+# Commandes visibles dans le menu "/" de Telegram (setMyCommands), avec descriptions.
+BOT_COMMANDS = [
+    ("start", "Démarrer le bot (verrouille le chat privé sur ton compte)"),
+    ("help", "Afficher l'aide complète"),
+    ("recap", "Récap : /recap · /recap 08:00 18:30 · /recap 16/05 · /recap 08/05 09:00 10/05 18:30 · /recap 10/05 18:30 = archive"),
+    ("stats", "Stats des messages : /stats · /stats 7 · /stats 16/05 · /stats 08/05 10/05"),
+    ("historique", "Récaps archivés : sélectionne par boutons cliquables"),
+]
+
+
+async def set_bot_commands(bot):
+    """Enregistre les commandes + descriptions du menu '/' (Bot API setMyCommands)."""
+    from telethon.tl import functions as tl_functions, types as tl_types
+    cmds = [tl_types.BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
+    await bot(tl_functions.bots.SetBotCommandsRequest(
+        scope=tl_types.BotCommandScopeDefault(), lang_code="", commands=cmds))
+    log.info("Commandes du menu '/' enregistrées : %s", ", ".join(c for c, _ in BOT_COMMANDS))
+
+
 # --------------------------------------------------------------------------
 # État persistant (state.json) : owner du bot + dernier récap envoyé
 # --------------------------------------------------------------------------
@@ -366,11 +385,17 @@ def message_link(chat_id, msg_id) -> str:
     return ""  # groupes basiques : pas de lien par message
 
 
+def _norm(s) -> str:
+    """Normalise pour le matching : casse, @, apostrophes courbes -> droit."""
+    return (s or "").lower().lstrip("@").replace("’", "'").replace("‘", "'").replace("`", "'")
+
+
 def chat_matches(spec: str, entity) -> bool:
-    """Match un sélecteur (@username, ID, ou titre exact, insensible à la casse)."""
-    s = spec.lower().lstrip("@")
-    uname = (getattr(entity, "username", None) or "").lower().lstrip("@")
-    title = (getattr(entity, "title", None) or "").lower()
+    """Match un sélecteur (@username, ID, ou titre exact, insensible à la casse
+    et aux apostrophes courbes)."""
+    s = _norm(spec)
+    uname = _norm(getattr(entity, "username", None))
+    title = _norm(getattr(entity, "title", None))
     sid = str(getattr(entity, "id", ""))
     return s in (uname, sid, title)
 
@@ -1173,6 +1198,10 @@ async def main():
         register_bot_handlers(bot, user_client, cfg)
         await user_client.start()
         await start_bot(bot, cfg)
+        try:
+            await set_bot_commands(bot)
+        except Exception as e:
+            log.warning("setMyCommands a échoué (menu '/' non mis à jour) : %s", e)
         log.info("Bot actif en chat privé (Ctrl+C pour arrêter). Récap quotidien à %s "
                  "(géré dans ce process).", cfg.recap_at)
         asyncio.create_task(daily_loop(user_client, bot, cfg))
