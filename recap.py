@@ -236,13 +236,16 @@ SYSTEM_PROMPT = """Tu es l'assistant de récapitulation Telegram de {owner}.
 On te fournit, pour chaque groupe, les messages de la période au format :
 [id] heure - Pseudo: texte <lien>
 "Pseudo (moi)" = message écrit par {owner} lui-même (à ne pas résumer, voir règles).
+"↩[id] Pseudo: « extrait »" = le message est une RÉPONSE au message [id] (extrait fourni).
 Chaque groupe est annoté d'un mode : [complet] ou [sélectif].
 
 Rédige un récap en Markdown, en français, structuré ainsi :
 
 ## <Nom> ([mode])
 (<Nom> = un groupe/canal, ou "Groupe › Sujet" pour un topic de forum)
-- **<Sujet / fil de discussion>** : 1 à 3 phrases résumant les échanges.
+- **HH:MM — Sujet / fil de discussion** : 1 à 3 phrases résumant l'échange.
+  Liste les sujets DANS L'ORDRE CHRONOLOGIQUE, chacun préfixé de son heure (HH:MM),
+  pour qu'on voie quelles conversations ont eu lieu à quelle heure.
   Si un point mérite d'être lu ou mérite une réponse, cite le lien du message
   clé au format [msg](https://t.me/c/<id>/<message_id>) en reprenant
   EXACTEMENT l'id fourni entre crochets.
@@ -260,6 +263,12 @@ Règles strictes :
   conversations, même courtes — {owner} y est impliqué à 100%.
 - Mode [sélectif] : ne retiens que ce qui mérite une lecture/réponse ou un
   sujet vraiment intéressant ; ignore le bavardage sans substance.
+- Un message annoté ↩[id] est une RÉPONSE : résume la CONVERSATION (question +
+  réponses enchaînées), jamais le message isolé.
+- UNE section ## par groupe fourni, dans tous les cas — même si tu conclus
+  "Rien d'urgent". Ne JAMAIS omettre un groupe de la liste fournie.
+- Situe les conversations dans le temps : heure exacte (HH:MM) + "cette nuit",
+  "ce matin", "il y a X min" quand c'est parlant.
 - Un lien [msg](...) doit TOUJOURS utiliser un id présent dans les messages
   fournis DANS LA MÊME SECTION (## <Groupe>) : un lien placé dans la section
   d'un groupe ne doit JAMAIS pointer vers un message d'un autre chat.
@@ -273,6 +282,8 @@ Règles strictes :
 - Reste factuel et compact."""
 
 USER_PROMPT = """Voici les messages du {from_h} au {to_h} ({hours} h).
+Nous sommes le {now_h} (heure locale) : tu peux situer les échanges
+("cette nuit", "ce matin", "il y a X min", "hier soir"...).
 {owner} est le propriétaire du compte.
 
 {contexte}"""
@@ -458,6 +469,7 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
     entries = []   # (date, ligne, out)
     own_dates = []
     total_chars = 0
+    raw = []
     async for msg in client.iter_messages(
             entity, reply_to=reply_to,
             offset_date=until + timedelta(seconds=1),
@@ -471,10 +483,17 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
         if total_chars >= cfg.max_chars_per_chat:
             log.warning("Chat %s tronqué à %d caractères.", name, total_chars)
             break
-        who = msg.sender
-        pseudo = (getattr(who, "username", None)
-                  or (getattr(who, "first_name", "") or "").strip()
-                  or "inconnu")
+        raw.append(msg)
+    raw.reverse()  # ordre chronologique
+    by_id = {m.id: m for m in raw}
+
+    def pseudo_of(m):
+        who = m.sender
+        return (getattr(who, "username", None)
+                or (getattr(who, "first_name", "") or "").strip()
+                or "inconnu")
+
+    for msg in raw:
         hour = msg.date.astimezone(ZoneInfo(cfg.timezone)).strftime("%H:%M")
         text = (msg.text or "").replace("\n", " ")
         if msg.media:
@@ -484,12 +503,24 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
         link = message_link(entity, msg.id)
         suffix = f" <{link}>" if link else ""
         marker = " (moi)" if msg.out else ""
+        # Réponse : on annote ↩[id_parent] avec un extrait du parent quand il
+        # est dans la fenêtre, pour que l'IA voie la conversation, pas un message isolé.
+        rid = getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None)
+        if rid:
+            parent = by_id.get(rid)
+            if parent is not None:
+                ptxt = ((parent.text or "[média]").replace("\n", " "))[:80]
+                reply = f" ↩[{rid}] {pseudo_of(parent)}: «{ptxt}»"
+            else:
+                reply = f" ↩[{rid}]"
+        else:
+            reply = ""
         total_chars += len(text)
-        entries.append((msg.date, f"[{msg.id}] {hour} - {pseudo}{marker}: {text}{suffix}",
+        entries.append((msg.date,
+                        f"[{msg.id}] {hour} - {pseudo_of(msg)}{marker}{reply}: {text}{suffix}",
                         bool(msg.out)))
         if msg.out:
             own_dates.append(msg.date)
-    entries.reverse()  # ordre chronologique
     return name, (entries or None), own_dates
 
 
@@ -572,6 +603,7 @@ async def collect(client: TelegramClient, cfg: Config, since: datetime, until: d
         if entries:
             mode = "complet" if any(chat_matches(s, ent) for s in cfg.full_chats) else "sélectif"
             collected.append((display, mode, entries, own_dates))
+            log.info("Extract : %s [%s] — %d messages.", display, mode, len(entries))
     return collected
 
 
@@ -623,6 +655,7 @@ async def summarize(client: TelegramClient, cfg: Config, collected, since: datet
          "content": USER_PROMPT.format(
              from_h=since.astimezone(tz).strftime("%d/%m %H:%M"),
              to_h=until.astimezone(tz).strftime("%d/%m %H:%M"),
+             now_h=until.astimezone(tz).strftime("%d/%m %H:%M"),
              hours=f"{hours:g}", owner=owner, contexte=contexte)},
     ]
 
@@ -759,6 +792,27 @@ def fix_links(recap_md: str, collected) -> str:
                                or name.split(" › ")[0] in parent_msgs) else None
         out.append(MD_LINK_RE.sub(repl, line))
     return "\n".join(out)
+
+
+HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
+
+
+def ensure_all_sections(recap_md: str, collected) -> str:
+    """Filet de sécurité : chaque groupe fourni doit avoir sa section '##'.
+    Si l'IA en a oublié, on ajoute une section minimale (Rien d'urgent)."""
+    heads = set()
+    for line in recap_md.splitlines():
+        m = HEADING_RE.match(line)
+        if m:
+            name = re.sub(r"\s*[\(\[]?(complet|sélectif)[\)\]]?\s*$", "", m.group(1).strip())
+            heads.add(name)
+            heads.add(name.split(" › ")[0])  # un topic couvre aussi son groupe parent
+    missing = [name for (name, _mode, _e, _o) in collected if name not in heads]
+    if missing:
+        log.warning("Sections absentes du récap, ajoutées en fallback : %s", missing)
+        recap_md = recap_md.rstrip() + "\n\n" + "\n\n".join(
+            f"## {name}\n→ Rien d'urgent." for name in missing) + "\n"
+    return recap_md
 
 
 def _cut_point(line: str, limit: int) -> int:
@@ -995,6 +1049,7 @@ async def run_window(user_client, bot, cfg: Config, since: datetime, until: date
     await reporter.step(3, 4, "récap par l'IA (Mistral : choix du modèle selon la taille de l'extract)…")
     recap, model_used, est_tokens = await summarize(user_client, cfg, collected, since, until)
     recap = fix_links(recap, collected)  # répare les liens t.me/c/ inventés ou faux
+    recap = ensure_all_sections(recap, collected)  # aucun groupe oublié
 
     # Stats du récap : nb messages, nb mots, temps de lecture normale estimé.
     msgs, words, minutes = extract_stats(collected)
