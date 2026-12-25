@@ -284,6 +284,8 @@ Règles strictes :
   un intérêt (décision, question ouverte, info utile, débat). Les vœux,
   réactions, partages de médias sans commentaire se résument en UNE bullet
   ("vœux de Noël échangés", "photos partagées") ou sont omis en [sélectif].
+- Un message annoté "(doublon — déjà couvert dans «...»" est un cross-post :
+  IGNORE-le, il est déjà résumé dans l'autre section.
 - Un lien [msg](...) doit TOUJOURS utiliser un id présent dans les messages
   fournis DANS LA MÊME SECTION (## <Groupe>) : un lien placé dans la section
   d'un groupe ne doit JAMAIS pointer vers un message d'un autre chat.
@@ -468,9 +470,10 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
                      reply_to=None):
     """Extract d'un chat (ou d'un topic si reply_to) sur [since, until].
 
-    Retourne (nom, entries, own_dates) où entries = [(date, ligne, out), ...]
-    en ordre chronologique et own_dates = dates des messages envoyés par
-    l'utilisateur (pour l'ancre). entries = None si rien dans la fenêtre.
+    Retourne (nom, entries, own_dates, parts) où entries = [(date, ligne, out), ...]
+    en ordre chronologique, own_dates = dates des messages envoyés par
+    l'utilisateur (pour l'ancre), et parts = {msg_id: (prefix, text, suffix)}
+    pour reconstruire une ligne (dédup cross-chat). entries = None si rien.
     Borné à RECAP_MAX_MSGS messages et RECAP_MAX_CHARS caractères PAR CHAT.
 
     Approche sûre : on itère depuis `until` vers le passé (offset_date),
@@ -483,6 +486,7 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
             or str(entity))
     entries = []   # (date, ligne, out)
     own_dates = []
+    parts = {}     # msg_id -> (prefix, text, suffix)
     total_chars = 0
     raw = []
     async for msg in client.iter_messages(
@@ -530,13 +534,15 @@ async def fetch_chat(client: TelegramClient, entity, since: datetime, until: dat
                 reply = f" ↩[{rid}]"
         else:
             reply = ""
+        prefix = f"{pseudo_of(msg)}{marker}{reply}"
+        parts[msg.id] = (prefix, text, suffix)
         total_chars += len(text)
         entries.append((msg.date,
-                        f"[{msg.id}] {hour} - {pseudo_of(msg)}{marker}{reply}: {text}{suffix}",
+                        f"[{msg.id}] {hour} - {prefix}: {text}{suffix}",
                         bool(msg.out)))
         if msg.out:
             own_dates.append(msg.date)
-    return name, (entries or None), own_dates
+    return name, (entries or None), own_dates, parts
 
 
 async def resolve_chats(client: TelegramClient, cfg: Config, include_ignored: bool = False):
@@ -623,16 +629,49 @@ async def collect(client: TelegramClient, cfg: Config, since: datetime, until: d
                 topic_sem.release()
 
     results = await asyncio.gather(*(one(j) for j in jobs))
-    collected = []
+    items = []  # (display, mode, entries, own_dates, parts)
     for res in results:
         if not res:
             continue
-        (display, ent, _tid), (_fname, entries, own_dates) = res
+        (display, ent, _tid), (_fname, entries, own_dates, parts) = res
         if entries:
             mode = "complet" if any(chat_matches(s, ent) for s in cfg.full_chats) else "sélectif"
-            collected.append((display, mode, entries, own_dates))
-            log.info("Extract : %s [%s] — %d messages.", display, mode, len(entries))
+            items.append((display, mode, entries, own_dates, parts))
+    items = dedupe_across_chats(items)
+    collected = []
+    for display, mode, entries, own_dates, _parts in items:
+        collected.append((display, mode, entries, own_dates))
+        log.info("Extract : %s [%s] — %d messages.", display, mode, len(entries))
     return collected
+
+
+def _norm_text(t: str) -> str:
+    return re.sub(r"\s+", " ", (t or "").lower()).strip()
+
+
+def dedupe_across_chats(items):
+    """Un même texte posté dans plusieurs chats (annonce cross-postée canal +
+    topic, forward…) n'est gardé en entier que dans le PREMIER chat ; dans
+    les autres, la ligne devient '(doublon — déjà couvert dans «...»)' pour
+    que le récap ne le répète pas dans chaque section."""
+    seen = {}  # norm_text -> (display, msg_id)
+    out = []
+    for display, mode, entries, own_dates, parts in items:
+        new_entries = []
+        for (d, line, o) in entries:
+            m = re.match(r"\[(\d+)\] (\d{2}:\d{2}) - ", line.strip())
+            mid, hour = int(m.group(1)), m.group(2)
+            prefix, text, suffix = parts[mid]
+            nt = _norm_text(text)
+            if len(nt) >= 20 and "[média]" not in text and nt in seen and seen[nt][0] != display:
+                other, _omid = seen[nt]
+                text = f"(doublon — déjà couvert dans «{other}»)"
+                line = f"[{mid}] {hour} - {prefix}: {text}{suffix}"
+            else:
+                seen.setdefault(nt, (display, mid))
+            new_entries.append((d, line, o))
+        out.append((display, mode, new_entries, own_dates, parts))
+    return out
 
 
 # --------------------------------------------------------------------------
