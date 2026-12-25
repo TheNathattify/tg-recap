@@ -665,12 +665,15 @@ def dedupe_across_chats(items):
             if len(nt) >= 20 and "[média]" not in text:
                 index.setdefault(nt, []).append((d, display, mid))
     # original par texte = occurrence la plus ancienne, s'il y a plusieurs chats
+    # (si plusieurs chats ont la MÊME date minimale = cross-post simultané :
+    # on garde les deux, on n'annote rien)
     orig_of_nt = {}
     for nt, occ in index.items():
         if len({disp for (_d, disp, _m) in occ}) > 1:
-            _d0, disp0, _m0 = min(occ, key=lambda x: x[0])
-            orig_of_nt[nt] = disp0
-    # passe 2 : réécrire les lignes des doublons
+            d0, disp0, _m0 = min(occ, key=lambda x: x[0])
+            orig_of_nt[nt] = (disp0, d0)
+    # passe 2 : réécrire les lignes des doublons (copie STRICTEMENT plus récente
+    # que l'original, dans un autre chat)
     out = []
     for display, mode, entries, own_dates, parts in items:
         new_entries = []
@@ -679,10 +682,11 @@ def dedupe_across_chats(items):
             mid, hour = int(m.group(1)), m.group(2)
             prefix, text, suffix = parts[mid]
             nt = _norm_text(text)
-            if (nt in orig_of_nt and orig_of_nt[nt] != display
-                    and len(nt) >= 20 and "[média]" not in text):
-                text = f"(doublon — original dans «{orig_of_nt[nt]}», message le plus ancien)"
-                line = f"[{mid}] {hour} - {prefix}: {text}{suffix}"
+            if (nt in orig_of_nt and len(nt) >= 20 and "[média]" not in text):
+                disp0, d0 = orig_of_nt[nt]
+                if disp0 != display and d > d0:
+                    text = f"(doublon — original dans «{disp0}», message le plus ancien)"
+                    line = f"[{mid}] {hour} - {prefix}: {text}{suffix}"
             new_entries.append((d, line, o))
         out.append((display, mode, new_entries, own_dates, parts))
     return out
