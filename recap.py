@@ -651,10 +651,26 @@ def _norm_text(t: str) -> str:
 
 def dedupe_across_chats(items):
     """Un même texte posté dans plusieurs chats (annonce cross-postée canal +
-    topic, forward…) n'est gardé en entier que dans le PREMIER chat ; dans
-    les autres, la ligne devient '(doublon — déjà couvert dans «...»)' pour
-    que le récap ne le répète pas dans chaque section."""
-    seen = {}  # norm_text -> (display, msg_id)
+    topic, forward…) n'est gardé en entier que là où se trouve L'ORIGINAL =
+    le message le PLUS ANCIEN (comparaison des dates). Dans les autres chats,
+    la ligne devient '(doublon — original dans «...»)' pour que le récap ne
+    le répète pas dans chaque section."""
+    # passe 1 : indexer les textes -> occurrences (date, chat, msg_id)
+    index = {}
+    for display, _mode, entries, _own, parts in items:
+        for (d, line, _o) in entries:
+            mid = int(re.match(r"\[(\d+)\]", line.strip()).group(1))
+            text = parts[mid][1]
+            nt = _norm_text(text)
+            if len(nt) >= 20 and "[média]" not in text:
+                index.setdefault(nt, []).append((d, display, mid))
+    # original par texte = occurrence la plus ancienne, s'il y a plusieurs chats
+    orig_of_nt = {}
+    for nt, occ in index.items():
+        if len({disp for (_d, disp, _m) in occ}) > 1:
+            _d0, disp0, _m0 = min(occ, key=lambda x: x[0])
+            orig_of_nt[nt] = disp0
+    # passe 2 : réécrire les lignes des doublons
     out = []
     for display, mode, entries, own_dates, parts in items:
         new_entries = []
@@ -663,12 +679,10 @@ def dedupe_across_chats(items):
             mid, hour = int(m.group(1)), m.group(2)
             prefix, text, suffix = parts[mid]
             nt = _norm_text(text)
-            if len(nt) >= 20 and "[média]" not in text and nt in seen and seen[nt][0] != display:
-                other, _omid = seen[nt]
-                text = f"(doublon — déjà couvert dans «{other}»)"
+            if (nt in orig_of_nt and orig_of_nt[nt] != display
+                    and len(nt) >= 20 and "[média]" not in text):
+                text = f"(doublon — original dans «{orig_of_nt[nt]}», message le plus ancien)"
                 line = f"[{mid}] {hour} - {prefix}: {text}{suffix}"
-            else:
-                seen.setdefault(nt, (display, mid))
             new_entries.append((d, line, o))
         out.append((display, mode, new_entries, own_dates, parts))
     return out
