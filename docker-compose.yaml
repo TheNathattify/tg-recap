@@ -4,14 +4,19 @@
 # (.dockerignore exclut .env, *.session, recaps/, state.json).
 #
 # Déploiement : Apps → Custom App → coller ce fichier.
-# Mise à jour : push sur GitHub → nouvelle image → bouton "Update" de l'app
-# dans TrueNAS (ou en Shell : docker pull ghcr.io/<user>/<repo>:latest puis restart).
+# Mise à jour AUTO : push sur GitHub → CI → nouvelle image GHCR → le watcher
+# intégré (toutes les RECAP_UPDATE_CHECK_MIN min) notifie dans Telegram (🔄 puis ✅)
+# et fait redémarrer le conteneur. Nécessite pull policy Always (TrueNAS) ou
+# l'image :latest (docker tire toujours :latest). Ne jamais épingler un SHA.
 name: tg-recap
 
 services:
   tg-recap:
     image: ghcr.io/thenathattify/tg-recap:latest
     restart: unless-stopped
+    init: true            # relaie proprement les signaux (STOPSIGNAL SIGINT -> Telethon)
+    # user: "1000:1000"   # défaut du Dockerfile (non-root) ; le volume /data doit
+                         # appartenir à 1000:1000 (chown -R 1000:1000 côté hôte)
     environment:
       RECAP_DATA_DIR: /data
       TZ: Europe/Paris        # heure du récap (RECAP_AT) et des logs
