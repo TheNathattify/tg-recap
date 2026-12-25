@@ -274,8 +274,9 @@ tests/              # fixture réaliste + test live hors ligne (51 checks)
 - **Estimation** : `/stats 7` (ou `/stats 08/05 10/05`) compte les messages et caractères
   réellement lus sur la période → tokens ≈ caractères / 4.
 - **Choix du modèle (auto)** : à chaque récap, la taille de l'extract est estimée
-  (~4 caractères/token) : si elle rentre dans `MISTRAL_CTX_DEFAULT`, on prend
-  `MISTRAL_MODEL` (small suffit pour du récap) ; sinon `MISTRAL_MODEL_BIG` si ça rentre
+  (~4 caractères/token) : si elle est sous `MISTRAL_BIG_THRESHOLD_TOKENS` (défaut 40000,
+  au-delà le petit modèle liste au lieu de résumer) et rentre dans `MISTRAL_CTX_DEFAULT`,
+  on prend `MISTRAL_MODEL` ; sinon `MISTRAL_MODEL_BIG` si ça rentre
   dans `MISTRAL_CTX_BIG` (1M tokens) ; sinon **résumé en plusieurs passes
   (map-reduce)** : l'extrait est découpé en morceaux qui rentrent dans le
   contexte, chaque morceau est résumé, puis les partiels sont fusionnés —

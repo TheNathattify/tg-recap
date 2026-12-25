@@ -119,6 +119,9 @@ class Config:
         self.model_big = os.environ.get("MISTRAL_MODEL_BIG", "mistral-large-latest")
         self.ctx_default = int(os.environ.get("MISTRAL_CTX_DEFAULT", "256000"))
         self.ctx_big = int(os.environ.get("MISTRAL_CTX_BIG", "1000000"))
+        # Seuil (tokens estimés) au-delà duquel on passe au modèle big :
+        # en dessous le petit modèle résume bien, au-dessus il liste les messages.
+        self.big_threshold = int(os.environ.get("MISTRAL_BIG_THRESHOLD_TOKENS", "40000"))
         self.mistral_reserve = int(os.environ.get("MISTRAL_RESERVE_TOKENS", "8000"))  # system + sortie
         # Plafonds de sécurité TRÈS hauts (aucune perte par défaut) : si un chat
         # dépasse vraiment ça, un warning est logué. La vraie limite est le
@@ -246,9 +249,14 @@ Rédige un récap en Markdown, en français, structuré ainsi :
 
 ## <Nom> ([mode])
 (<Nom> = un groupe/canal, ou "Groupe › Sujet" pour un topic de forum)
-- **HH:MM — Sujet / fil de discussion** : 1 à 3 phrases résumant l'échange.
-  Liste les sujets DANS L'ORDRE CHRONOLOGIQUE, chacun préfixé de son heure (HH:MM),
-  pour qu'on voie quelles conversations ont eu lieu à quelle heure.
+- **HH:MM — Sujet / fil de discussion** : 1 à 3 phrases résumant la CONVERSATION
+  en tes propres mots. Chaque bullet = UN fil (regroupe les messages liés par ↩
+  et par proximité horaire), JAMAIS un message isolé.
+  Liste les fils DANS L'ORDRE CHRONOLOGIQUE, préfixés de leur heure (HH:MM) ou
+  plage (HH:MM à HH:MM) quand un fil s'étale.
+  INTERDIT de recopier ou lister les messages un par un (pas de "16:45 — pseudo : texte").
+  Compresse : ~10 bullets max par section ; si un même sujet revient en plusieurs
+  fils, fusionne-les en un seul bullet.
   Si un point mérite d'être lu ou mérite une réponse, cite le lien du message
   clé au format [msg](https://t.me/c/<id>/<message_id>) en reprenant
   EXACTEMENT l'id fourni entre crochets.
@@ -272,6 +280,10 @@ Règles strictes :
   "Rien d'urgent". Ne JAMAIS omettre un groupe de la liste fournie.
 - Situe les conversations dans le temps : heure exacte (HH:MM) + "cette nuit",
   "ce matin", "il y a X min" quand c'est parlant.
+- Le récap doit être un RÉSUMÉ, pas une retranscription : ne garde que ce qui a
+  un intérêt (décision, question ouverte, info utile, débat). Les vœux,
+  réactions, partages de médias sans commentaire se résument en UNE bullet
+  ("vœux de Noël échangés", "photos partagées") ou sont omis en [sélectif].
 - Un lien [msg](...) doit TOUJOURS utiliser un id présent dans les messages
   fournis DANS LA MÊME SECTION (## <Groupe>) : un lien placé dans la section
   d'un groupe ne doit JAMAIS pointer vers un message d'un autre chat.
@@ -637,11 +649,13 @@ def pick_model(cfg: Config, contexte_chars: int):
       passes (map-reduce), AUCUNE troncature de l'extrait.
     """
     est = contexte_chars // 4 + cfg.mistral_reserve  # ~4 caractères/token
-    if est <= cfg.ctx_default:
+    # Au-delà du seuil, le petit modèle a tendance à lister au lieu de résumer :
+    # on passe sur le gros modèle (meilleure tenue des longs extraits).
+    if est <= min(cfg.ctx_default, cfg.big_threshold):
         return cfg.model, est, False
     if est <= cfg.ctx_big:
-        log.warning("Extract ~%d tokens > contexte de %s (%d) -> modèle big %s.",
-                    est, cfg.model, cfg.ctx_default, cfg.model_big)
+        log.warning("Extract ~%d tokens > seuil %d -> modèle big %s.",
+                    est, cfg.big_threshold, cfg.model_big)
         return cfg.model_big, est, False
     log.warning("Extract ~%d tokens > contexte de %s (%d) -> %s en plusieurs passes (map-reduce).",
                 est, cfg.model_big, cfg.ctx_big, cfg.model_big)
